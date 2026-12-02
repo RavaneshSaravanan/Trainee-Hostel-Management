@@ -63,32 +63,22 @@ function imageElementToDataUrl(img) {
  * into a safe base64 Data URL so it never taints HTML5 Canvas or triggers CORS errors.
  * Returns '' if conversion fails so callers can try fallback sources cleanly.
  */
-async function toDataUrlSafe(src) {
-  if (!src || typeof src !== 'string') return '';
-  const directData = normalizeImageDataUrl(src);
-  if (directData) return directData;
-
-  const trimmed = src.trim();
-  const resolvedUrl = resolveMediaUrl(trimmed);
-  if (!resolvedUrl) return '';
-
+async function fetchToDataUrl(targetUrl, attachAuth = false, timeoutMs = 20000) {
+  if (!targetUrl) return '';
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const token = getToken();
     const headers = {};
-    const isPublicEndpoint = trimmed.includes('/api/public/') || resolvedUrl.includes('/api/public/');
-    const isProtectedApi =
-      !isPublicEndpoint &&
-      (trimmed.startsWith('/api/') ||
-        resolvedUrl.includes(window.location.host) ||
-        (BASE_URL && resolvedUrl.startsWith(BASE_URL)));
-    if (token && isProtectedApi) {
+    if (attachAuth && token) {
       headers.Authorization = `Bearer ${token}`;
     }
 
-    const response = await fetch(resolvedUrl, {
+    const response = await fetch(targetUrl, {
       headers,
-      mode: 'cors',
+      mode: targetUrl.startsWith('blob:') || targetUrl.startsWith('/') ? 'same-origin' : 'cors',
       cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
@@ -106,14 +96,47 @@ async function toDataUrlSafe(src) {
     const normalized = normalizeImageDataUrl(rawDataUrl);
     if (normalized) return normalized;
     throw new Error('Invalid data URL generated');
-  } catch (err) {
-    // Fallback: try loading directly as a CORS-enabled Image and reading pixels
-    const corsImg = await preloadImage(resolvedUrl);
-    const fromImg = imageElementToDataUrl(corsImg);
-    if (fromImg) return fromImg;
-    console.warn(`[ID Card] Could not convert image to safe Data URL: ${err.message}`);
-    return '';
+  } finally {
+    if (timer) clearTimeout(timer);
   }
+}
+
+async function toDataUrlSafe(src) {
+  if (!src || typeof src !== 'string') return '';
+  const directData = normalizeImageDataUrl(src);
+  if (directData) return directData;
+
+  const trimmed = src.trim();
+  const resolvedUrl = resolveMediaUrl(trimmed);
+  if (!resolvedUrl) return '';
+
+  const isPublicEndpoint = trimmed.includes('/api/public/') || resolvedUrl.includes('/api/public/');
+  const isProtectedApi =
+    !isPublicEndpoint &&
+    (trimmed.startsWith('/api/') ||
+      resolvedUrl.includes(window.location.host) ||
+      (BASE_URL && resolvedUrl.startsWith(BASE_URL)));
+
+  const urlsToTry = [resolvedUrl];
+  // If BASE_URL differs from current origin (e.g. local monolith build), also try same-origin path
+  if (trimmed.startsWith('/') && resolvedUrl !== trimmed) {
+    urlsToTry.push(trimmed);
+  }
+
+  for (const url of urlsToTry) {
+    try {
+      const dataUrl = await fetchToDataUrl(url, isProtectedApi);
+      if (dataUrl) return dataUrl;
+    } catch (err) {
+      // Fallback: try loading directly as a CORS-enabled Image and reading pixels
+      const corsImg = await preloadImage(url);
+      const fromImg = imageElementToDataUrl(corsImg);
+      if (fromImg) return fromImg;
+      console.warn(`[ID Card] Could not convert image (${url.slice(0, 60)}): ${err.message}`);
+    }
+  }
+
+  return '';
 }
 
 /**
@@ -123,7 +146,7 @@ function preloadImage(src) {
   return new Promise((resolve) => {
     if (!src) return resolve(null);
     const img = new Image();
-    if (!src.startsWith('data:')) {
+    if (!src.startsWith('data:') && !src.startsWith('blob:')) {
       img.crossOrigin = 'anonymous';
     }
     img.onload = async () => {
@@ -154,6 +177,9 @@ async function resolveTraineePhotoDataUrl(trainee, cardEl = null) {
   const candidates = [];
   if (trainee.photo && typeof trainee.photo === 'string') {
     candidates.push(trainee.photo);
+  }
+  if (trainee.photoDriveUrl && typeof trainee.photoDriveUrl === 'string' && !candidates.includes(trainee.photoDriveUrl)) {
+    candidates.push(trainee.photoDriveUrl);
   }
 
   const idForPhoto = trainee.traineeId || trainee.qrId || trainee.hostelId;
@@ -207,9 +233,15 @@ async function resolveTraineePhotoDataUrl(trainee, cardEl = null) {
 export default function VerticalIdCard({ trainee, onClose, embedded = false, customTemplate = null }) {
   const { config, notify } = useStore();
   const cardRef = useRef(null);
-  const [downloading, setDownloading] = useState(false);
+  const photoPromiseRef = useRef(Promise.resolve(''));
+  const logoPromiseRef = useRef(Promise.resolve(''));
+  const [downloading, setDownloading] = useState(''); // '' | 'pdf' | 'png'
+  const [photoLoading, setPhotoLoading] = useState(false);
+  const [logoLoading, setLogoLoading] = useState(false);
   const [photoDataUrl, setPhotoDataUrl] = useState('');
+  const [logoDataUrl, setLogoDataUrl] = useState('');
   const [photoError, setPhotoError] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
 
   const tpl = customTemplate || config.idCardTemplate || DEFAULT_IDCARD_TEMPLATE;
   const branding = config.orgBranding || DEFAULT_ORG_BRANDING;
@@ -220,8 +252,91 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
   const accentColor = tpl.accentColor || '#8B5CF6';
   const footerText = tpl.footerText || `Authorized Trainee ID Card · ${companyName}`;
   const showLogo = tpl.showLogo !== false;
-  const effectiveLogo = showLogo ? resolveMediaUrl(tpl.customLogo || branding.logo || config.logo || '') : '';
+  const rawLogo = showLogo ? (tpl.customLogo || branding.logo || config.logo || '') : '';
+  const effectiveLogo = showLogo ? resolveMediaUrl(rawLogo) : '';
   const photoRadius = tpl.photoShape === 'square' ? '18px' : '50%';
+
+  const traineeKey = trainee?.traineeId || trainee?.qrId || trainee?.hostelId || '';
+  const hasExpectedPhoto = Boolean(trainee?.photo || trainee?.photoDriveId || trainee?.photoDriveUrl);
+
+  // Pre-convert trainee photo to safe base64 Data URL so it is ready before download
+  useEffect(() => {
+    let active = true;
+    setPhotoDataUrl('');
+    setPhotoError(false);
+    setDownloadError('');
+
+    if (!trainee) {
+      setPhotoLoading(false);
+      photoPromiseRef.current = Promise.resolve('');
+      return () => { active = false; };
+    }
+
+    const immediate = normalizeImageDataUrl(trainee.photo);
+    if (immediate) {
+      setPhotoDataUrl(immediate);
+      setPhotoLoading(false);
+      photoPromiseRef.current = Promise.resolve(immediate);
+      return () => { active = false; };
+    }
+
+    setPhotoLoading(hasExpectedPhoto);
+    const p = resolveTraineePhotoDataUrl(trainee, cardRef.current)
+      .then((dataUrl) => {
+        if (active) {
+          if (dataUrl) setPhotoDataUrl(dataUrl);
+          setPhotoLoading(false);
+        }
+        return dataUrl;
+      })
+      .catch(() => {
+        if (active) setPhotoLoading(false);
+        return '';
+      });
+    photoPromiseRef.current = p;
+
+    return () => {
+      active = false;
+    };
+  }, [traineeKey, trainee?.photo, trainee?.photoDriveId, trainee?.photoDriveUrl, hasExpectedPhoto]);
+
+  // Pre-convert company logo to safe base64 Data URL so it is ready before download
+  useEffect(() => {
+    let active = true;
+    setLogoDataUrl('');
+    if (!rawLogo) {
+      setLogoLoading(false);
+      logoPromiseRef.current = Promise.resolve('');
+      return () => { active = false; };
+    }
+
+    const immediate = normalizeImageDataUrl(rawLogo);
+    if (immediate) {
+      setLogoDataUrl(immediate);
+      setLogoLoading(false);
+      logoPromiseRef.current = Promise.resolve(immediate);
+      return () => { active = false; };
+    }
+
+    setLogoLoading(true);
+    const p = toDataUrlSafe(rawLogo)
+      .then((dataUrl) => {
+        if (active) {
+          if (dataUrl) setLogoDataUrl(dataUrl);
+          setLogoLoading(false);
+        }
+        return dataUrl;
+      })
+      .catch(() => {
+        if (active) setLogoLoading(false);
+        return '';
+      });
+    logoPromiseRef.current = p;
+
+    return () => {
+      active = false;
+    };
+  }, [rawLogo]);
 
   if (!trainee) return null;
 
@@ -230,21 +345,8 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
   const fallbackPreviewPhoto =
     normalizeImageDataUrl(trainee.photo) ||
     resolveMediaUrl(
-      trainee.photo || ((trainee.photoDriveId || trainee.traineeId || trainee.qrId) ? `/api/public/photo/${encodeURIComponent(trainee.traineeId || trainee.qrId)}` : '')
+      trainee.photo || trainee.photoDriveUrl || ((trainee.photoDriveId || trainee.traineeId || trainee.qrId) ? `/api/public/photo/${encodeURIComponent(trainee.traineeId || trainee.qrId)}` : '')
     );
-
-  // Pre-convert trainee photo to safe base64 Data URL so it is ready for instant canvas draw
-  useEffect(() => {
-    let active = true;
-    setPhotoDataUrl('');
-    setPhotoError(false);
-    resolveTraineePhotoDataUrl(trainee, cardRef.current).then((dataUrl) => {
-      if (active && dataUrl) setPhotoDataUrl(dataUrl);
-    });
-    return () => {
-      active = false;
-    };
-  }, [trainee?.photo, trainee?.photoDriveId, trainee?.traineeId, trainee?.qrId]);
 
   // Clean, isolated print handler: prints ONLY the ID card
   const handlePrint = () => {
@@ -284,18 +386,30 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
     ctx.fillStyle = accentColor;
     ctx.fillRect(0, 185, canvas.width, 8);
 
-    // 4. Preload Assets as embedded Data URLs so Canvas is never tainted
+    // 4. Wait for preloading assets and resolve embedded Data URLs so Canvas is never tainted
+    const [pendingLogo, pendingPhoto] = await Promise.all([
+      logoPromiseRef.current.catch(() => ''),
+      photoPromiseRef.current.catch(() => ''),
+    ]);
+
     const [safeLogoSrc, safePhotoSrc] = await Promise.all([
-      effectiveLogo ? toDataUrlSafe(effectiveLogo) : Promise.resolve(''),
-      photoDataUrl && photoDataUrl.startsWith('data:')
-        ? Promise.resolve(photoDataUrl)
-        : resolveTraineePhotoDataUrl(trainee, cardRef.current),
+      logoDataUrl || pendingLogo || (rawLogo ? toDataUrlSafe(rawLogo) : Promise.resolve('')),
+      (photoDataUrl && photoDataUrl.startsWith('data:') ? photoDataUrl : '') ||
+        (pendingPhoto && pendingPhoto.startsWith('data:') ? pendingPhoto : '') ||
+        resolveTraineePhotoDataUrl(trainee, cardRef.current),
     ]);
 
     const [logoImg, photoImg] = await Promise.all([
       safeLogoSrc ? preloadImage(safeLogoSrc) : Promise.resolve(null),
       safePhotoSrc ? preloadImage(safePhotoSrc) : Promise.resolve(null),
     ]);
+
+    // Check if preview image is actually visible on screen; if trainee has a photo, fail loudly rather than exporting a blank box
+    const domPreviewImg = cardRef.current?.querySelector?.('.id-card-photo');
+    const previewHasPhoto = Boolean(hasExpectedPhoto || (domPreviewImg && domPreviewImg.complete && domPreviewImg.naturalWidth > 0));
+    if (previewHasPhoto && !photoImg) {
+      throw new Error('Unable to embed trainee profile photo into the downloaded ID card. Please wait for the image to load or try again.');
+    }
 
     // Draw Company Logo if available
     if (logoImg && logoImg.width > 0) {
@@ -358,6 +472,7 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
     } else {
       ctx.arc(canvas.width / 2, photoBoxY + photoSize / 2, photoSize / 2, 0, Math.PI * 2);
     }
+    ctx.closePath();
     ctx.lineWidth = 5;
     ctx.strokeStyle = accentColor;
     ctx.stroke();
@@ -374,16 +489,18 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
     const pillH = 42;
     const pillX = canvas.width / 2 - pillW / 2;
     const pillY = 455;
+    ctx.beginPath();
     if (ctx.roundRect) {
       ctx.roundRect(pillX, pillY, pillW, pillH, 21);
     } else {
       ctx.rect(pillX, pillY, pillW, pillH);
     }
+    ctx.closePath();
     ctx.fill();
 
     ctx.fillStyle = '#5B21B6';
     ctx.font = 'bold 22px monospace';
-    ctx.fillText(trainee.traineeId, canvas.width / 2, pillY + 29);
+    ctx.fillText(trainee.traineeId || trainee.qrId || '—', canvas.width / 2, pillY + 29);
 
     // 8. Trainee Details Rows (Configurable)
     const items = [];
@@ -443,10 +560,15 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
     return canvas;
   };
 
+  const fileIdTag = trainee.traineeId || trainee.qrId || 'TRAINEE';
+  const assetsBusy = Boolean(downloading) || photoLoading || logoLoading;
+
   // PDF Generation with standard CR80 physical proportions
   const handleDownloadPdf = async () => {
+    if (assetsBusy) return;
     try {
-      setDownloading(true);
+      setDownloadError('');
+      setDownloading('pdf');
       notify('Generating high-resolution ID card PDF…');
       const canvas = await generateCanvas();
       const imgData = canvas.toDataURL('image/png');
@@ -458,32 +580,41 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
       });
 
       pdf.addImage(imgData, 'PNG', 0, 0, 54, 85.6);
-      pdf.save(`ID-CARD-${trainee.traineeId}.pdf`);
+      pdf.save(`ID-CARD-${fileIdTag}.pdf`);
       notify('✓ ID Card PDF downloaded successfully.');
     } catch (err) {
       console.error('[ID Card PDF Error]', err);
-      notify(`PDF generation error: ${err.message}`);
+      const msg = err.message || 'Failed to generate ID Card PDF.';
+      setDownloadError(msg);
+      notify(`PDF generation error: ${msg}`);
     } finally {
-      setDownloading(false);
+      setDownloading('');
     }
   };
 
   // Direct PNG Download
   const handleDownloadImage = async () => {
+    if (assetsBusy) return;
     try {
+      setDownloadError('');
+      setDownloading('png');
       notify('Generating ID card image…');
       const canvas = await generateCanvas();
       const url = canvas.toDataURL('image/png');
       const a = document.createElement('a');
       a.href = url;
-      a.download = `ID-CARD-${trainee.traineeId}.png`;
+      a.download = `ID-CARD-${fileIdTag}.png`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       notify('✓ ID Card image downloaded successfully.');
     } catch (err) {
       console.error('[ID Card Image Error]', err);
-      notify(`Image download error: ${err.message}`);
+      const msg = err.message || 'Failed to generate ID Card image.';
+      setDownloadError(msg);
+      notify(`Image download error: ${msg}`);
+    } finally {
+      setDownloading('');
     }
   };
 
@@ -494,23 +625,31 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
         type="button"
         className="btn btn-primary"
         onClick={handleDownloadPdf}
-        disabled={downloading}
+        disabled={assetsBusy}
         title="Download high-resolution printable ID card PDF"
       >
-        <Icon name="download" size={15} /> {downloading ? 'Generating PDF…' : 'Download ID Card (PDF)'}
+        <Icon name="download" size={15} />{' '}
+        {photoLoading || logoLoading
+          ? 'Loading Photo…'
+          : downloading === 'pdf'
+          ? 'Generating PDF…'
+          : 'Download ID Card (PDF)'}
       </button>
       <button
         type="button"
         className="btn btn-ghost"
         onClick={handleDownloadImage}
+        disabled={assetsBusy}
         title="Download ID card as PNG image"
       >
-        <Icon name="download" size={15} /> Download (PNG)
+        <Icon name="download" size={15} />{' '}
+        {downloading === 'png' ? 'Generating PNG…' : 'Download (PNG)'}
       </button>
       <button
         type="button"
         className="btn btn-ghost"
         onClick={handlePrint}
+        disabled={Boolean(downloading)}
         title="Print ID card directly on card printer or paper"
       >
         <Icon name="print" size={15} /> Print ID Card
@@ -522,12 +661,22 @@ export default function VerticalIdCard({ trainee, onClose, embedded = false, cus
     <div className="id-card-modal-wrap">
       {actionButtons}
 
+      {downloadError && (
+        <div
+          className="alert-banner bad no-print"
+          style={{ marginBottom: 12, maxWidth: 420, width: '100%' }}
+        >
+          <Icon name="alert" size={18} />
+          <div className="alert-text">{downloadError}</div>
+        </div>
+      )}
+
       {/* Printable & Screen-Visible Vertical Card in Violet Theme */}
       <div className="vertical-id-card violet-id-card" ref={cardRef} id="printable-id-card">
         {/* Card Header */}
         <div className="id-card-header" style={{ background: `linear-gradient(135deg, ${headerBgStart} 0%, ${headerBgEnd} 100%)` }}>
-          {effectiveLogo ? (
-            <img src={effectiveLogo} alt="Company Logo" className="id-card-logo" />
+          {logoDataUrl || effectiveLogo ? (
+            <img src={logoDataUrl || effectiveLogo} alt="Company Logo" className="id-card-logo" />
           ) : (
             <div className="id-card-header-icon">
               <Icon name="home" size={24} />

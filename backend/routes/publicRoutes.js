@@ -242,26 +242,31 @@ const serveTraineePhoto = async (req, res) => {
           return stream.pipe(res);
         }
       }
-      const fetchTarget = driveMatch?.[1]
-        ? `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`
-        : urlCandidate;
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
-        const upstream = await fetch(fetchTarget, { signal: controller.signal });
-        clearTimeout(timer);
-        if (upstream.ok) {
-          const ct = upstream.headers.get('content-type') || 'image/jpeg';
-          if (ct.startsWith('image/') || ct === 'application/octet-stream') {
-            const buf = Buffer.from(await upstream.arrayBuffer());
-            if (buf.length > 0) {
-              res.setHeader('Content-Type', ct === 'application/octet-stream' ? 'image/jpeg' : ct);
-              return res.send(buf);
+      const fetchTargets = driveMatch?.[1]
+        ? [
+            `https://drive.google.com/uc?export=download&id=${driveMatch[1]}`,
+            `https://drive.google.com/thumbnail?id=${driveMatch[1]}&sz=w1000`,
+          ]
+        : [urlCandidate];
+      for (const fetchTarget of fetchTargets) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 8000);
+          const upstream = await fetch(fetchTarget, { signal: controller.signal });
+          clearTimeout(timer);
+          if (upstream.ok) {
+            const ct = upstream.headers.get('content-type') || 'image/jpeg';
+            if (ct.startsWith('image/') || ct === 'application/octet-stream') {
+              const buf = Buffer.from(await upstream.arrayBuffer());
+              if (buf.length > 0) {
+                res.setHeader('Content-Type', ct === 'application/octet-stream' ? 'image/jpeg' : ct);
+                return res.send(buf);
+              }
             }
           }
+        } catch {
+          // Try next target
         }
-      } catch {
-        // Fall through to 404
       }
     }
 
