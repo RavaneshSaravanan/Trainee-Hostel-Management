@@ -14,7 +14,7 @@ import { Role } from '../models/Role.js';
 import { User } from '../models/User.js';
 import { getRev, bumpRev } from '../models/Meta.js';
 import { DEFAULT_CONFIG, DEFAULT_ROLES, SUPER_ROLE, withDefaults } from '../defaults.js';
-import { addThreeCalendarMonths } from '../utils/validity.js';
+import { addThreeCalendarMonths, classifyTrainee } from '../utils/validity.js';
 import { fmtDate } from '../utils/dates.js';
 import { sendTraineeWelcomeEmail, sendTraineeIdCardEmail } from '../services/emailService.js';
 import { validateCapacityReduction } from '../services/roomService.js';
@@ -178,31 +178,34 @@ router.get('/trainees/export', auth, async (req, res) => {
       'Submission Date',
     ];
 
-    const rows = trainees.map((t) => [
-      t.traineeId || '',
-      t.name || '',
-      t.mobile || '',
-      t.email || '',
-      fmtDate(t.dob),
-      t.gender || '',
-      t.qualification || '',
-      t.food || '',
-      t.address1 || '',
-      t.state || '',
-      t.guardianName || '',
-      t.guardianContact || '',
-      fmtDate(t.joiningDate),
-      fmtDate(t.freeStayExpiryDate),
-      t.employmentStatus || '',
-      t.hostelStatus || '',
-      t.approvalStatus || '',
-      t.hostel || '',
-      t.roomNo || '',
-      t.qrId || '',
-      t.paymentStatus || 'FREE',
-      t.approvedBy || '',
-      fmtDate(t.submissionDate),
-    ]);
+    const rows = trainees.map((t) => {
+      const classification = classifyTrainee(t);
+      return [
+        t.traineeId || '',
+        t.name || '',
+        t.mobile || '',
+        t.email || '',
+        fmtDate(t.dob),
+        t.gender || '',
+        t.qualification || '',
+        t.food || '',
+        t.address1 || '',
+        t.state || '',
+        t.guardianName || '',
+        t.guardianContact || '',
+        fmtDate(t.joiningDate),
+        fmtDate(classification.expiryDate || t.freeStayExpiryDate),
+        t.employmentStatus || '',
+        t.hostelStatus || '',
+        t.approvalStatus || '',
+        t.hostel || '',
+        t.roomNo || '',
+        t.qrId || '',
+        classification.status,
+        t.approvedBy || '',
+        fmtDate(t.submissionDate),
+      ];
+    });
 
     const format = req.query.format || 'json';
     if (format === 'csv') {

@@ -2,7 +2,21 @@ export const pad = (n, len = 2) => String(n).padStart(len, '0');
 
 const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-export const todayStr = () => iso(new Date());
+export const todayStr = () => {
+  const tz = process.env.APP_TIMEZONE || 'Asia/Kolkata';
+  try {
+    const formatted = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) return formatted;
+  } catch {
+    // Fallback to local clock if timeZone is invalid
+  }
+  return iso(new Date());
+};
 
 export const fmtDate = (d) => {
   if (!d) return '—';

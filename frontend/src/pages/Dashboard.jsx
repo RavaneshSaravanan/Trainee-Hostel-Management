@@ -5,7 +5,7 @@ import { Badge, Card, Icon, Table } from '../components/ui.jsx';
 import { fmtDate, todayStr } from '../utils/dates.js';
 import { dayCounts, occupantsOf } from '../utils/summary.js';
 import { isComplete } from '../utils/details.js';
-import { classifyTrainee } from '../utils/validity.js';
+import { classifyTrainee, normalizeDateStr } from '../utils/validity.js';
 import { exportDashboardPptx } from '../utils/pptxExport.js';
 import {
   HostelOccupancyChart,
@@ -45,8 +45,9 @@ export default function Dashboard() {
   const ts = useMemo(() => {
     return db.trainees.filter((t) => {
       if (f.hostel && t.hostel !== f.hostel) return false;
-      if (f.from && (!t.joiningDate || t.joiningDate < f.from)) return false;
-      if (f.to && (!t.joiningDate || t.joiningDate > f.to)) return false;
+      const jDate = normalizeDateStr(t.joiningDate);
+      if (f.from && (!jDate || jDate < f.from)) return false;
+      if (f.to && (!jDate || jDate > f.to)) return false;
       return true;
     });
   }, [db.trainees, f]);

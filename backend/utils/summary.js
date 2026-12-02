@@ -1,4 +1,4 @@
-import { addThreeCalendarMonths } from './validity.js';
+import { addThreeCalendarMonths, normalizeDateStr } from './validity.js';
 
 export const ATT_CODES = ['A', 'B', 'C', 'G', '12HRS', 'WO', 'L', 'OUTING'];
 export const ROOM_HOLDING_STATUSES = ['ACTIVE', 'ON LEAVE', 'OUTING', 'TEMPORARY VACATE'];
@@ -53,26 +53,26 @@ export function computeSummary(db, traineeId, from, to) {
     });
 
   // Free vs Paid Living Days calculation (3 calendar months free period rule)
-  const joiningDate = trainee?.joiningDate || '';
+  const joiningDate = normalizeDateStr(trainee?.joiningDate);
   const expiryDate = joiningDate ? addThreeCalendarMonths(joiningDate) : '';
 
   let freeLivingDays = 0;
   let paidLivingDays = 0;
 
   if (livingDays > 0) {
-    if (!joiningDate || !expiryDate || expiryDate >= to) {
+    if (!joiningDate || !expiryDate || expiryDate > to) {
       freeLivingDays = livingDays;
       paidLivingDays = 0;
-    } else if (expiryDate < from) {
+    } else if (expiryDate <= from) {
       freeLivingDays = 0;
       paidLivingDays = livingDays;
     } else {
-      // Expires partway through month
+      // Completes 3 months partway through period
       let freeCount = 0;
       let paidCount = 0;
       for (const a of att) {
         if (['A', 'B', 'C', 'G', '12HRS', 'WO', 'L', 'OUTING'].includes(a.status)) {
-          if (a.date <= expiryDate) freeCount++;
+          if (a.date < expiryDate) freeCount++;
           else paidCount++;
         }
       }
@@ -81,7 +81,7 @@ export function computeSummary(db, traineeId, from, to) {
         paidLivingDays = paidCount;
       } else {
         const totalSpan = daysDiff(from, to) + 1;
-        const freeSpan = Math.max(0, daysDiff(from, expiryDate) + 1);
+        const freeSpan = Math.max(0, daysDiff(from, expiryDate));
         const freeRatio = Math.min(1, Math.max(0, freeSpan / totalSpan));
         freeLivingDays = Math.round(livingDays * freeRatio);
         paidLivingDays = livingDays - freeLivingDays;
@@ -89,7 +89,9 @@ export function computeSummary(db, traineeId, from, to) {
     }
   }
 
-  const isConfirmedPaid = trainee?.paymentStatus === 'PAID' || (Array.isArray(trainee?.paymentHistory) && trainee.paymentHistory.length > 0);
+  const isConfirmedPaid =
+    String(trainee?.paymentStatus || '').trim().toUpperCase() === 'PAID' ||
+    (Array.isArray(trainee?.paymentHistory) && trainee.paymentHistory.length > 0);
 
   return {
     A, B, C, G, H12, WO, L, OUT,
@@ -100,7 +102,7 @@ export function computeSummary(db, traineeId, from, to) {
     paidLivingDays,
     totalLivingDays: livingDays,
     isFreeTrainee: freeLivingDays > 0,
-    isPaidTrainee: isConfirmedPaid,
+    isPaidTrainee: paidLivingDays > 0 || isConfirmedPaid,
   };
 }
 
