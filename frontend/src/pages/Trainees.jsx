@@ -9,6 +9,7 @@ import { fmtDate } from '../utils/dates.js';
 import { occupantsOf } from '../utils/summary.js';
 import { isComplete, missingDetails } from '../utils/details.js';
 import { classifyTrainee } from '../utils/validity.js';
+import { matchesTraineeIdOrMobile } from '../utils/traineeSearch.js';
 import { isValidAadhaar, isValidEmail } from '../utils/validators.js';
 import { api, getToken, BASE_URL } from '../utils/api.js';
 
@@ -44,9 +45,12 @@ function Master({ initialQ, initialDetails }) {
   const [status, setStatus] = useState('');
   const [stayCategory, setStayCategory] = useState('');
 
-  const lc = q.toLowerCase();
+  const trimmedQ = q.trim();
+  const lc = trimmedQ.toLowerCase();
   const list = db.trainees.filter((t) =>
-    (!lc || [t.traineeId, t.hostelId, t.name, t.mobile, t.hostel, t.roomNo].some((v) => String(v || '').toLowerCase().includes(lc))) &&
+    (!lc ||
+      matchesTraineeIdOrMobile(t, trimmedQ) ||
+      [t.name, t.hostel, t.roomNo].some((v) => String(v || '').trim().toLowerCase().includes(lc))) &&
     (!hostel || t.hostel === hostel) &&
     (!status || t.hostelStatus === status) &&
     (!details || (details === 'pending') === !isComplete(t, config.customFields)) &&
@@ -148,14 +152,30 @@ function Pending() {
 }
 
 function Rooms() {
-  const { db, route } = useStore();
+  const { db, route, navigate } = useStore();
   const [room, setRoom] = useState(null);   // {hostel, no}
   const [moving, setMoving] = useState(null); // trainee
   const [allocating, setAllocating] = useState(null); // trainee
+  const [searchQ, setSearchQ] = useState('');
+
+  const cleanSearch = searchQ.trim();
+  const hasSearch = cleanSearch.length > 0;
+
+  // Search across the entire MongoDB trainee dataset in application state
+  const matchedTrainees = hasSearch
+    ? db.trainees.filter((t) => matchesTraineeIdOrMobile(t, cleanSearch))
+    : [];
+
+  const matchedKeys = new Set(
+    matchedTrainees.map((t) => t.traineeId || t.qrId || t.hostelId || t._id)
+  );
 
   // Trainees who are approved but awaiting room assignment
   const unallocated = db.trainees.filter(
-    (t) => (t.approvalStatus === 'APPROVED' || t.hostelStatus === 'APPROVED') && !t.roomNo
+    (t) =>
+      (t.approvalStatus === 'APPROVED' || t.hostelStatus === 'APPROVED') &&
+      !t.roomNo &&
+      (!hasSearch || matchesTraineeIdOrMobile(t, cleanSearch))
   );
 
   useEffect(() => {
@@ -170,6 +190,9 @@ function Rooms() {
   const rows = [];
   db.hostels.forEach((h) => h.rooms.forEach((r) => {
     const occ = occupantsOf(db, h.name, r.no);
+    if (hasSearch && !occ.some((o) => matchedKeys.has(o.traineeId || o.qrId || o.hostelId || o._id))) {
+      return;
+    }
     rows.push([
       h.name, r.no, `${occ.length}/${r.capacity}`,
       occ.length ? occ.map((o) => o.name).join(', ') : <span className="muted">Vacant</span>,
@@ -179,6 +202,89 @@ function Rooms() {
 
   return (
     <>
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="filter-bar">
+          <input
+            className="input"
+            placeholder="Search by Trainee ID or Mobile Number…"
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+            aria-label="Search trainees by Trainee ID or Mobile Number"
+          />
+          {searchQ && (
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => setSearchQ('')}
+            >
+              <Icon name="x" size={14} /> Clear
+            </button>
+          )}
+        </div>
+      </div>
+
+      {hasSearch && (
+        <Card
+          title={`Matching Trainees (${matchedTrainees.length})`}
+          sub={`Room allocation details for "${cleanSearch}"`}
+          noPad
+          style={{ marginBottom: 16 }}
+        >
+          <Table
+            headers={['Photo', 'Trainee ID', 'Name', 'Mobile', 'Hostel', 'Room No.', 'Hostel Status', 'Actions']}
+            empty="No trainees found"
+            rows={matchedTrainees.map((t) => {
+              const tKey = t.traineeId || t.qrId || t.hostelId || t._id;
+              const isAllocated = Boolean(t.hostel && t.roomNo);
+              const canAllocate = (t.approvalStatus === 'APPROVED' || t.hostelStatus === 'APPROVED') && !t.roomNo;
+              return [
+                <Avatar trainee={t} />,
+                <a className="link" onClick={() => navigate('trainee-profile', { id: tKey })}>
+                  {t.traineeId || '—'}
+                </a>,
+                t.name,
+                t.mobile || '—',
+                t.hostel || 'Not allocated',
+                t.roomNo ? `Room ${t.roomNo}` : 'Unallocated',
+                <Badge status={t.hostelStatus} />,
+                <div className="row-actions">
+                  {isAllocated && (
+                    <>
+                      <button
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => setRoom({ hostel: t.hostel, no: t.roomNo })}
+                      >
+                        <Icon name="bed" size={14} /> Manage
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-xs"
+                        onClick={() => setMoving(t)}
+                      >
+                        <Icon name="edit" size={13} /> Move
+                      </button>
+                    </>
+                  )}
+                  {canAllocate && (
+                    <button
+                      className="btn btn-primary btn-xs"
+                      onClick={() => setAllocating(t)}
+                    >
+                      <Icon name="bed" size={13} /> Allocate Room
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => navigate('trainee-profile', { id: tKey })}
+                  >
+                    <Icon name="eye" size={14} /> View
+                  </button>
+                </div>,
+              ];
+            })}
+          />
+        </Card>
+      )}
+
       {unallocated.length > 0 && (
         <Card
           title={`Approved Trainees Awaiting Room Allocation (${unallocated.length})`}
@@ -209,7 +315,7 @@ function Rooms() {
       <Card title="Configured Hostels & Room Occupancy" noPad>
         <Table
           headers={['Hostel', 'Room No.', 'Occupancy', 'Occupants', '']}
-          empty="No rooms found. Add hostels and configure rooms in Admin Console."
+          empty={hasSearch ? 'No trainees found' : 'No rooms found. Add hostels and configure rooms in Admin Console.'}
           rows={rows}
         />
         {room && !moving && (
