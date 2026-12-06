@@ -5,15 +5,31 @@ dotenv.config();
 
 let memoryServer = null;
 let connectingPromise = null;
+let connectingStartedAt = 0;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
+let lastReconnectAt = 0;
 let isClosing = false;
 let lastDbError = '';
 
 const MAX_STARTUP_ATTEMPTS = 3;
 const MAX_RECONNECT_ATTEMPTS = 5;
+const RECONNECT_COOLDOWN_MS = 60000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(message);
+      err.code = 'ETIMEDOUT';
+      err.name = 'MongoNetworkTimeoutError';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
 
 // Mask MongoDB credentials in logs
 export function maskMongoUri(uri) {
@@ -73,24 +89,33 @@ function clearReconnectTimer() {
   }
 }
 
-export function scheduleReconnect() {
+export function scheduleReconnect({ fromRequest = false } = {}) {
   if (isClosing) return;
   if (mongoose.connection.readyState === 1 || connectingPromise || reconnectTimer) return;
+
+  // After a temporary outage exceeds MAX_RECONNECT_ATTEMPTS, allow fresh recovery once cooldown elapses
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-    console.warn(
-      `[Database] Reached max automatic reconnect attempts (${MAX_RECONNECT_ATTEMPTS}). Waiting for next explicit recovery or health probe.`
-    );
-    return;
+    if (fromRequest && Date.now() - lastReconnectAt >= RECONNECT_COOLDOWN_MS) {
+      reconnectAttempts = 0;
+    } else {
+      return;
+    }
   }
 
   reconnectAttempts += 1;
-  const delayMs = Math.min(30000, 2000 * Math.pow(2, reconnectAttempts - 1));
-  console.warn(`[Database] Scheduling reconnect attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms...`);
+  lastReconnectAt = Date.now();
+  // First delay is 5s so Mongoose/MongoClient native SDAM can self-heal before resetting client
+  const delayMs = Math.min(30000, 5000 * Math.pow(2, reconnectAttempts - 1));
+  console.warn(`[Database] Scheduling reconnect check ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms...`);
 
   reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
-    if (isClosing || mongoose.connection.readyState === 1) return;
+    if (isClosing || mongoose.connection.readyState === 1 || connectingPromise) return;
     try {
+      // If a previous native connect got stuck in connecting without active connectingPromise, reset cleanly
+      if (mongoose.connection.readyState !== 0) {
+        await mongoose.disconnect().catch(() => {});
+      }
       await connectDB({ maxAttempts: 1, skipMemoryFallback: true });
       reconnectAttempts = 0;
       lastDbError = '';
@@ -99,6 +124,20 @@ export function scheduleReconnect() {
       scheduleReconnect();
     }
   }, delayMs);
+}
+
+export function getActiveConnectPromise() {
+  return connectingPromise;
+}
+
+export function resetIfWedged(maxStuckMs = 35000) {
+  if (
+    mongoose.connection.readyState === 2 &&
+    !connectingPromise &&
+    (!connectingStartedAt || Date.now() - connectingStartedAt > maxStuckMs)
+  ) {
+    scheduleReconnect({ fromRequest: true });
+  }
 }
 
 // Connection lifecycle event listeners
@@ -206,13 +245,24 @@ export async function connectDB({ maxAttempts = MAX_STARTUP_ATTEMPTS, skipMemory
     ...(isAtlas ? { family: 4 } : {}),
   };
 
+  connectingStartedAt = Date.now();
+  const hardTimeoutMs = (options.serverSelectionTimeoutMS || 20000) + (options.connectTimeoutMS || 15000) + 5000;
+
   connectingPromise = (async () => {
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         console.log(`[Database] Connecting to MongoDB (${maskMongoUri(envUri)}) [attempt ${attempt}/${maxAttempts}]...`);
 
-        const conn = await mongoose.connect(envUri, options);
+        if (mongoose.connection.readyState !== 0 && mongoose.connection.readyState !== 1) {
+          await mongoose.disconnect().catch(() => {});
+        }
+
+        const conn = await withTimeout(
+          mongoose.connect(envUri, options),
+          hardTimeoutMs,
+          'MongoDB connection attempt timed out (DNS SRV or server handshake stalled).'
+        );
 
         const host = conn.connection.host || 'unknown';
         const dbName = conn.connection.name || 'trainee-hostel';
@@ -231,6 +281,8 @@ export async function connectDB({ maxAttempts = MAX_STARTUP_ATTEMPTS, skipMemory
           `[Database] MongoDB Connection Error (attempt ${attempt}/${maxAttempts}):`,
           lastDbError
         );
+
+        await mongoose.disconnect().catch(() => {});
 
         if (attempt < maxAttempts && !isClosing) {
           const backoffMs = Math.min(8000, 1500 * Math.pow(2, attempt - 1));
@@ -302,6 +354,7 @@ export async function connectDB({ maxAttempts = MAX_STARTUP_ATTEMPTS, skipMemory
     return await connectingPromise;
   } finally {
     connectingPromise = null;
+    connectingStartedAt = 0;
   }
 }
 

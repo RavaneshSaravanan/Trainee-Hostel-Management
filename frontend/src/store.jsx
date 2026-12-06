@@ -75,11 +75,24 @@ export function StoreProvider({ children }) {
     (async () => {
       try {
         if (getToken()) {
-          const s = await api('/api/state');
+          let s;
+          try {
+            s = await api('/api/state');
+          } catch (firstErr) {
+            if (firstErr?.status === 503) {
+              await new Promise((r) => setTimeout(r, 2500));
+              s = await api('/api/state');
+            } else {
+              throw firstErr;
+            }
+          }
           const me = JSON.parse(localStorage.getItem('hostel_me') || 'null');
           if (me) { applyServer(s); setSession(me); }
         }
-      } catch (e) { if (e.status === 401) setToken(''); }
+      } catch (e) {
+        if (e.status === 401) setToken('');
+        else if (e.status === 503) setSyncError(e.message || 'Database service temporarily unavailable.');
+      }
       try {
         const p = await api('/api/public', { auth: false });
         if (!getToken()) setConfigRaw((c) => withDefaults({ ...c, ...p }));

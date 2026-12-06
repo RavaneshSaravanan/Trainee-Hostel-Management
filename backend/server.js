@@ -6,7 +6,15 @@ import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import { connectDB, closeDB, getDbStatus, pingDB, scheduleReconnect } from './config/db.js';
+import {
+  connectDB,
+  closeDB,
+  getDbStatus,
+  pingDB,
+  scheduleReconnect,
+  getActiveConnectPromise,
+  resetIfWedged,
+} from './config/db.js';
 import { Trainee } from './models/Trainee.js';
 import { seedDatabase } from './seed.js';
 
@@ -171,8 +179,35 @@ app.use('/api', (req, res, next) => {
     return next();
   }
 
-  // If currently connecting, wait briefly for the active connection promise
+  // If currently connecting, wait briefly for the active connection promise or event
   if (mongoose.connection.readyState === 2) {
+    resetIfWedged();
+    const activePromise = getActiveConnectPromise();
+    if (activePromise) {
+      Promise.race([
+        activePromise.then(() => mongoose.connection.readyState === 1),
+        new Promise((resolve) => setTimeout(() => resolve(mongoose.connection.readyState === 1), 8000)),
+      ])
+        .then((connected) => {
+          if (res.headersSent) return;
+          if (connected || mongoose.connection.readyState === 1) return next();
+          return res.status(503).json({
+            error: 'Database is initializing. Please try again in a moment.',
+            code: 'DATABASE_INITIALIZING',
+            retryable: true,
+          });
+        })
+        .catch(() => {
+          if (res.headersSent) return;
+          return res.status(503).json({
+            error: 'Database service temporarily unavailable. Please retry shortly.',
+            code: 'DATABASE_UNAVAILABLE',
+            retryable: true,
+          });
+        });
+      return;
+    }
+
     let settled = false;
     const finish = (connected) => {
       if (settled) return;
@@ -191,7 +226,7 @@ app.use('/api', (req, res, next) => {
       }
     };
     const onConnect = () => finish(true);
-    const timer = setTimeout(() => finish(mongoose.connection.readyState === 1), 3000);
+    const timer = setTimeout(() => finish(mongoose.connection.readyState === 1), 5000);
     mongoose.connection.once('connected', onConnect);
     res.on('close', () => {
       settled = true;
@@ -202,7 +237,7 @@ app.use('/api', (req, res, next) => {
   }
 
   // Disconnected / disconnecting: schedule bounded background reconnect and return 503
-  scheduleReconnect();
+  scheduleReconnect({ fromRequest: true });
   return res.status(503).json({
     error: 'Database service temporarily unavailable. Reconnecting — please retry shortly.',
     code: 'DATABASE_UNAVAILABLE',
