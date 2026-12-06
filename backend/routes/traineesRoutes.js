@@ -310,7 +310,11 @@ router.put('/trainees/:id', auth, async (req, res) => {
       trainee.remarks = String(body.remarks).trim();
       updatedFieldsList.push('remarks');
     }
-    if (body.photo !== undefined && body.photo) {
+    if (
+      body.photo !== undefined &&
+      body.photo &&
+      !/^(\/|https?:\/\/[^/]+\/)api\/(public\/photo|trainees\/[^/]+\/photo)\//i.test(String(body.photo).trim())
+    ) {
       trainee.photo = String(body.photo);
       updatedFieldsList.push('photo');
     }

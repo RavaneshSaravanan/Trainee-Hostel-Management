@@ -29,6 +29,52 @@ function sanitizeForSet(obj) {
   return clean;
 }
 
+const isPhotoProxyUrl = (val) =>
+  typeof val === 'string' &&
+  /^(\/|https?:\/\/[^/]+\/)api\/(public\/photo|trainees\/[^/]+\/photo)\//i.test(val.trim());
+
+async function fetchStateTrainees(maxTimeMS = 25000) {
+  const rawTrainees = await Trainee.aggregate([
+    {
+      $project: {
+        _id: 0,
+        __v: 0,
+        aadharEncrypted: 0,
+        aadharHash: 0,
+        passwordHash: 0,
+      },
+    },
+    {
+      $addFields: {
+        photo: {
+          $cond: [
+            {
+              $or: [
+                { $gt: [{ $strLenBytes: { $ifNull: ['$photo', ''] } }, 0] },
+                { $gt: [{ $strLenBytes: { $ifNull: ['$photoDriveId', ''] } }, 0] },
+                { $gt: [{ $strLenBytes: { $ifNull: ['$photoDriveUrl', ''] } }, 0] },
+              ],
+            },
+            '__STORED__',
+            '',
+          ],
+        },
+      },
+    },
+  ]).option({ maxTimeMS });
+
+  return rawTrainees.map((t) => {
+    const idForPhoto = t.traineeId || t.qrId || t.hostelId || '';
+    return {
+      ...t,
+      photo:
+        t.photo === '__STORED__' && idForPhoto
+          ? `/api/public/photo/${encodeURIComponent(idForPhoto)}`
+          : '',
+    };
+  });
+}
+
 function valuesEqual(a, b) {
   if (a === b) return true;
   if (a instanceof Date) a = a.toISOString();
@@ -82,17 +128,17 @@ export async function buildStateForUser(user) {
     configDoc,
     roleDocs,
   ] = await Promise.all([
-    Hostel.find({}, { _id: 0, __v: 0 }).lean(),
-    Trainee.find({}, { _id: 0, __v: 0 }).lean(),
-    Attendance.find({}, { _id: 0, __v: 0 }).lean(),
-    Leave.find({}, { _id: 0, __v: 0 }).lean(),
-    OutingVacate.find({}, { _id: 0, __v: 0 }).lean(),
-    Resignation.find({}, { _id: 0, __v: 0 }).lean(),
-    Remark.find({}, { _id: 0, __v: 0 }).lean(),
-    RoomHistory.find({}, { _id: 0, __v: 0 }).lean(),
-    DailySummary.find({}, { _id: 0, __v: 0 }).lean(),
-    Config.findOne({ key: 'main' }, { _id: 0, __v: 0, key: 0 }).lean(),
-    Role.find({}, { _id: 0, __v: 0 }).lean(),
+    Hostel.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    fetchStateTrainees(25000),
+    Attendance.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    Leave.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    OutingVacate.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    Resignation.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    Remark.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    RoomHistory.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    DailySummary.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+    Config.findOne({ key: 'main' }, { _id: 0, __v: 0, key: 0 }).maxTimeMS(15000).lean(),
+    Role.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
   ]);
 
   const dailySummary = {};
@@ -412,7 +458,7 @@ router.put('/state', auth, async (req, res) => {
       existingRoleDocs,
     ] = await Promise.all([
       Hostel.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
-      Trainee.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      fetchStateTrainees(25000),
       Attendance.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
       Leave.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
       OutingVacate.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
@@ -482,6 +528,10 @@ router.put('/state', auth, async (req, res) => {
         for (const t of db.trainees) {
           if (!t || (!t.traineeId && !t.qrId)) continue;
           const data = sanitizeForSet(t);
+          // Preserve stored MongoDB/Drive photo when state payload carries generated photo proxy URL
+          if (isPhotoProxyUrl(data.photo)) {
+            delete data.photo;
+          }
           if (data.joiningDate && !data.freeStayExpiryDate) {
             data.freeStayExpiryDate = addThreeCalendarMonths(data.joiningDate);
           }
