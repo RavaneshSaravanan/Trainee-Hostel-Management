@@ -5,6 +5,15 @@ dotenv.config();
 
 let memoryServer = null;
 let connectingPromise = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let isClosing = false;
+let lastDbError = '';
+
+const MAX_STARTUP_ATTEMPTS = 3;
+const MAX_RECONNECT_ATTEMPTS = 5;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Mask MongoDB credentials in logs
 export function maskMongoUri(uri) {
@@ -16,8 +25,87 @@ export function maskMongoUri(uri) {
   );
 }
 
+/**
+ * Identifies transient/connectivity MongoDB errors so routes return 503 instead of 401/500.
+ */
+export function isDbConnectivityError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+
+  if (
+    [
+      'MongoNetworkTimeoutError',
+      'MongoNetworkError',
+      'MongoServerSelectionError',
+      'MongooseServerSelectionError',
+      'MongoWaitQueueTimeoutError',
+      'MongoNotConnectedError',
+      'MongoTopologyClosedError',
+      'MongoExpiredSessionError',
+    ].includes(name)
+  ) {
+    return true;
+  }
+
+  if (['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+
+  return (
+    msg.includes('timed out') ||
+    msg.includes('topology was destroyed') ||
+    msg.includes('client must be connected') ||
+    msg.includes('server selection') ||
+    msg.includes('buffering timed out') ||
+    msg.includes('not connected') ||
+    msg.includes('connection pool') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout')
+  );
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+export function scheduleReconnect() {
+  if (isClosing) return;
+  if (mongoose.connection.readyState === 1 || connectingPromise || reconnectTimer) return;
+  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+    console.warn(
+      `[Database] Reached max automatic reconnect attempts (${MAX_RECONNECT_ATTEMPTS}). Waiting for next explicit recovery or health probe.`
+    );
+    return;
+  }
+
+  reconnectAttempts += 1;
+  const delayMs = Math.min(30000, 2000 * Math.pow(2, reconnectAttempts - 1));
+  console.warn(`[Database] Scheduling reconnect attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms...`);
+
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (isClosing || mongoose.connection.readyState === 1) return;
+    try {
+      await connectDB({ maxAttempts: 1, skipMemoryFallback: true });
+      reconnectAttempts = 0;
+      lastDbError = '';
+    } catch (err) {
+      lastDbError = err.message || 'Reconnect failed';
+      scheduleReconnect();
+    }
+  }, delayMs);
+}
+
 // Connection lifecycle event listeners
 mongoose.connection.on('connected', () => {
+  clearReconnectTimer();
+  reconnectAttempts = 0;
+  lastDbError = '';
   console.log('[Database] MongoDB connected successfully.');
 });
 
@@ -25,21 +113,64 @@ mongoose.connection.on('disconnected', () => {
   console.warn(
     '[Database] MongoDB connection disconnected. Monitoring reconnection...'
   );
+  if (!isClosing) {
+    scheduleReconnect();
+  }
+});
+
+mongoose.connection.on('reconnecting', () => {
+  console.log('[Database] MongoDB attempting to reconnect...');
 });
 
 mongoose.connection.on('reconnected', () => {
+  clearReconnectTimer();
+  reconnectAttempts = 0;
+  lastDbError = '';
   console.log('[Database] MongoDB connection restored successfully.');
 });
 
 mongoose.connection.on('error', (err) => {
-  console.error('[Database] MongoDB runtime error:', err.message);
+  lastDbError = err?.message || 'Unknown MongoDB runtime error';
+  console.error('[Database] MongoDB runtime error:', lastDbError);
 });
 
-// Connect to MongoDB
-export async function connectDB() {
+export function getDbStatus() {
+  const readyState = mongoose.connection.readyState;
+  const map = {
+    0: 'disconnected',
+    1: 'connected',
+    2: 'connecting',
+    3: 'disconnecting',
+  };
+  return {
+    readyState,
+    state: map[readyState] || 'unknown',
+    connected: readyState === 1,
+    reconnectAttempts,
+    lastError: lastDbError || null,
+  };
+}
+
+export async function pingDB(timeoutMs = 3000) {
+  if (mongoose.connection.readyState !== 1 || !mongoose.connection.db) {
+    return { ok: false, error: 'Database not connected' };
+  }
+  const start = Date.now();
+  try {
+    await mongoose.connection.db.admin().command({ ping: 1 }, { maxTimeMS: timeoutMs });
+    return { ok: true, latencyMs: Date.now() - start };
+  } catch (err) {
+    lastDbError = err.message || 'Ping failed';
+    return { ok: false, latencyMs: Date.now() - start, error: lastDbError };
+  }
+}
+
+// Connect to MongoDB (single shared Mongoose connection with bounded exponential backoff)
+export async function connectDB({ maxAttempts = MAX_STARTUP_ATTEMPTS, skipMemoryFallback = false } = {}) {
+  isClosing = false;
+
   // Already connected
   if (mongoose.connection.readyState === 1) {
-    console.log('[Database] Already connected.');
     return mongoose.connection;
   }
 
@@ -57,105 +188,127 @@ export async function connectDB() {
     envUri.startsWith('mongodb+srv://') ||
     envUri.includes('.mongodb.net');
 
-  const isLocal =
-    envUri.includes('localhost') ||
-    envUri.includes('127.0.0.1');
+  const isProd = process.env.NODE_ENV === 'production';
 
   const options = {
     dbName: 'trainee-hostel',
-    serverSelectionTimeoutMS: isAtlas ? 15000 : 2500,
+    serverSelectionTimeoutMS: isAtlas ? 20000 : 3000,
+    connectTimeoutMS: isAtlas ? 15000 : 3000,
     socketTimeoutMS: 45000,
-    maxPoolSize: 10,
-    minPoolSize: 0,
-    autoIndex: true,
+    heartbeatFrequencyMS: 10000,
+    waitQueueTimeoutMS: 10000,
+    maxPoolSize: 15,
+    minPoolSize: isAtlas ? 1 : 0,
+    maxIdleTimeMS: 60000,
+    retryWrites: true,
+    retryReads: true,
+    autoIndex: !isProd,
+    ...(isAtlas ? { family: 4 } : {}),
   };
 
   connectingPromise = (async () => {
-    try {
-      console.log('[Database] Connecting to MongoDB...');
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        console.log(`[Database] Connecting to MongoDB (${maskMongoUri(envUri)}) [attempt ${attempt}/${maxAttempts}]...`);
 
-      const conn = await mongoose.connect(envUri, options);
+        const conn = await mongoose.connect(envUri, options);
 
-      const host = conn.connection.host || 'unknown';
-      const dbName = conn.connection.name || 'trainee-hostel';
+        const host = conn.connection.host || 'unknown';
+        const dbName = conn.connection.name || 'trainee-hostel';
+        reconnectAttempts = 0;
+        lastDbError = '';
 
-      console.log(
-        `[Database] MongoDB Connected Successfully: ${host}/${dbName} (${isAtlas ? 'MongoDB Atlas' : 'Local MongoDB'})`
-      );
+        console.log(
+          `[Database] MongoDB Connected Successfully: ${host}/${dbName} (${isAtlas ? 'MongoDB Atlas' : 'Local MongoDB'})`
+        );
 
-      return conn;
-    } catch (err) {
-      console.error(
-        '[Database] MongoDB Connection Error:',
-        err.message
-      );
+        return conn;
+      } catch (err) {
+        lastErr = err;
+        lastDbError = err?.message || 'Connection failed';
+        console.error(
+          `[Database] MongoDB Connection Error (attempt ${attempt}/${maxAttempts}):`,
+          lastDbError
+        );
 
-      // In-memory fallback ONLY if explicitly requested or if no URI is provided at all
-      const useMemoryFallback = process.env.USE_MEMORY_DB === 'true' || (!process.env.MONGODB_URI && !process.env.MONGO_URI);
-      if (useMemoryFallback) {
-        try {
-          console.warn(
-            '[Database] Primary MongoDB URI not provided or USE_MEMORY_DB enabled. Starting embedded in-memory MongoDB...'
-          );
-
-          const { MongoMemoryServer } = await import(
-            'mongodb-memory-server'
-          );
-
-          memoryServer = await MongoMemoryServer.create();
-
-          const memoryUri = memoryServer.getUri();
-
-          const conn = await mongoose.connect(memoryUri, {
-            dbName: 'trainee-hostel',
-            serverSelectionTimeoutMS: 10000,
-            maxPoolSize: 10,
-            autoIndex: true,
-          });
-
-          console.log(
-            `[Database] Embedded In-Memory MongoDB Connected Successfully: ${conn.connection.host}/${conn.connection.name}`
-          );
-
-          // Seed default collections if empty
-          try {
-            const { seedDatabase } = await import('../seed.js');
-            await seedDatabase();
-          } catch (seedErr) {
-            console.warn('[Database] Embedded seed notice:', seedErr.message);
-          }
-
-          return conn;
-        } catch (memoryError) {
-          console.error(
-            '[Database] Embedded MongoDB Error:',
-            memoryError.message
-          );
-
-          throw memoryError;
+        if (attempt < maxAttempts && !isClosing) {
+          const backoffMs = Math.min(8000, 1500 * Math.pow(2, attempt - 1));
+          console.warn(`[Database] Retrying connection in ${backoffMs}ms...`);
+          await sleep(backoffMs);
         }
       }
-
-      if (isAtlas) {
-        console.error(`
-[Database] MongoDB Atlas connection error. Mongoose will automatically retry.
-1. Check your internet connectivity / DNS.
-2. Verify your IP is whitelisted on MongoDB Atlas (Network Access).
-3. Verify cluster0 is active.
-        `);
-      }
-
-      throw err;
-    } finally {
-      connectingPromise = null;
     }
+
+    // In-memory fallback ONLY if explicitly requested or if no URI is provided at all
+    const useMemoryFallback =
+      !skipMemoryFallback &&
+      (process.env.USE_MEMORY_DB === 'true' || (!process.env.MONGODB_URI && !process.env.MONGO_URI));
+
+    if (useMemoryFallback) {
+      try {
+        console.warn(
+          '[Database] Primary MongoDB URI not provided or USE_MEMORY_DB enabled. Starting embedded in-memory MongoDB...'
+        );
+
+        const { MongoMemoryServer } = await import(
+          'mongodb-memory-server'
+        );
+
+        memoryServer = await MongoMemoryServer.create();
+
+        const memoryUri = memoryServer.getUri();
+
+        const conn = await mongoose.connect(memoryUri, {
+          dbName: 'trainee-hostel',
+          serverSelectionTimeoutMS: 10000,
+          maxPoolSize: 10,
+          autoIndex: true,
+        });
+
+        console.log(
+          `[Database] Embedded In-Memory MongoDB Connected Successfully: ${conn.connection.host}/${conn.connection.name}`
+        );
+
+        // Seed default collections if empty
+        try {
+          const { seedDatabase } = await import('../seed.js');
+          await seedDatabase();
+        } catch (seedErr) {
+          console.warn('[Database] Embedded seed notice:', seedErr.message);
+        }
+
+        return conn;
+      } catch (memoryError) {
+        console.error(
+          '[Database] Embedded MongoDB Error:',
+          memoryError.message
+        );
+
+        throw memoryError;
+      }
+    }
+
+    if (isAtlas) {
+      console.error(
+        '[Database] MongoDB Atlas connection failed. Verify DNS resolution, IP Access List (Network Access), cluster status, and MONGODB_URI.'
+      );
+    }
+
+    throw lastErr || new Error('Failed to connect to MongoDB');
   })();
 
-  return connectingPromise;
+  try {
+    return await connectingPromise;
+  } finally {
+    connectingPromise = null;
+  }
 }
 
 // Graceful shutdown
 export async function closeDB() {
+  isClosing = true;
+  clearReconnectTimer();
   try {
     if (mongoose.connection.readyState !== 0) {
       await mongoose.disconnect();

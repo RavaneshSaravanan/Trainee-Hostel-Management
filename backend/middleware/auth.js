@@ -1,8 +1,10 @@
 import jwt from 'jsonwebtoken';
+import mongoose from 'mongoose';
 import { User } from '../models/User.js';
 import { Role } from '../models/Role.js';
 import { SUPER_ROLE, DEFAULT_ROLES } from '../defaults.js';
 import { getJwtSecret } from '../config/jwt.js';
+import { isDbConnectivityError } from '../config/db.js';
 
 export async function auth(req, res, next) {
   try {
@@ -12,10 +14,23 @@ export async function auth(req, res, next) {
       return res.status(401).json({ error: 'Please sign in again.' });
     }
 
-    const secret = getJwtSecret();
-    const decoded = jwt.verify(token, secret);
+    let decoded;
+    try {
+      const secret = getJwtSecret();
+      decoded = jwt.verify(token, secret);
+    } catch {
+      return res.status(401).json({ error: 'Please sign in again.' });
+    }
 
-    const user = await User.findOne({ id: decoded.id, active: true });
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database service is temporarily unavailable. Please retry in a moment.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
+
+    const user = await User.findOne({ id: decoded.id, active: true }).maxTimeMS(8000);
     if (!user) {
       return res.status(401).json({ error: 'Please sign in again.' });
     }
@@ -23,6 +38,13 @@ export async function auth(req, res, next) {
     req.user = user;
     next();
   } catch (err) {
+    if (isDbConnectivityError(err)) {
+      return res.status(503).json({
+        error: 'Database service timed out or is temporarily unavailable. Please retry shortly.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
     return res.status(401).json({ error: 'Please sign in again.' });
   }
 }
@@ -59,7 +81,7 @@ export async function requireReports(req, res, next) {
 
   // For other roles, inspect the role's permitted pages in DB
   try {
-    let role = await Role.findOne({ id: req.user.roleId }).lean();
+    let role = await Role.findOne({ id: req.user.roleId }).maxTimeMS(8000).lean();
     if (!role) {
       role = DEFAULT_ROLES.find((r) => r.id === req.user.roleId);
     }
@@ -70,6 +92,13 @@ export async function requireReports(req, res, next) {
     }
     next();
   } catch (err) {
+    if (isDbConnectivityError(err)) {
+      return res.status(503).json({
+        error: 'Database service is temporarily unavailable while checking permissions.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
     return res.status(500).json({ error: 'Authorization error checking role permissions.' });
   }
 }

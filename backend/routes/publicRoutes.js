@@ -53,9 +53,6 @@ function escapeRegex(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-// Safely drop obsolete unique index on plain-text aadhar if present in Mongo Atlas
-Trainee.collection.dropIndex('aadhar_1').catch(() => {});
-
 const registerLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,

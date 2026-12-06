@@ -6,7 +6,8 @@ import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
-import { connectDB, closeDB } from './config/db.js';
+import { connectDB, closeDB, getDbStatus, pingDB, scheduleReconnect } from './config/db.js';
+import { Trainee } from './models/Trainee.js';
 import { seedDatabase } from './seed.js';
 
 import authRoutes from './routes/auth.js';
@@ -102,53 +103,111 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-// Health check endpoint (reports process uptime and MongoDB connection state)
+// Health check endpoint (always responds 200 to confirm backend process availability + DB status)
 app.get('/api/health', (req, res) => {
-  const dbStatus = mongoose.connection.readyState;
-  const dbStatusMap = {
-    0: 'disconnected',
-    1: 'connected',
-    2: 'connecting',
-    3: 'disconnecting',
-  };
+  const dbInfo = getDbStatus();
   res.json({
-    status: dbStatus === 1 ? 'healthy' : 'degraded',
-    database: dbStatusMap[dbStatus] || 'unknown',
+    status: dbInfo.connected ? 'healthy' : 'degraded',
+    backend: 'up',
+    database: dbInfo.state,
+    readyState: dbInfo.readyState,
+    dbConnected: dbInfo.connected,
+    reconnectAttempts: dbInfo.reconnectAttempts,
+    lastDbError: dbInfo.lastError,
     timestamp: new Date().toISOString(),
     uptime: process.uptime(),
   });
 });
 
+// Strict database readiness probe (returns 503 when MongoDB is unreachable)
+app.get(['/api/health/db', '/api/ready'], async (req, res) => {
+  const dbInfo = getDbStatus();
+  if (!dbInfo.connected) {
+    scheduleReconnect();
+    return res.status(503).json({
+      ok: false,
+      status: 'unhealthy',
+      database: dbInfo.state,
+      readyState: dbInfo.readyState,
+      error: dbInfo.lastError || 'Database connection is not active.',
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  const ping = await pingDB(3000);
+  if (!ping.ok) {
+    return res.status(503).json({
+      ok: false,
+      status: 'unhealthy',
+      database: 'unreachable',
+      readyState: dbInfo.readyState,
+      latencyMs: ping.latencyMs,
+      error: ping.error || 'Database ping failed.',
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  return res.json({
+    ok: true,
+    status: 'healthy',
+    database: 'connected',
+    readyState: dbInfo.readyState,
+    latencyMs: ping.latencyMs,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Database readiness check for API routes
 app.use('/api', (req, res, next) => {
-  // Allow health check without blocking
-  if (req.path === '/health') return next();
+  // Allow health/readiness probes without blocking
+  if (req.path === '/health' || req.path === '/health/db' || req.path === '/ready') {
+    return next();
+  }
 
   if (mongoose.connection.readyState === 1) {
     return next();
   }
 
-  // If currently connecting, wait briefly
+  // If currently connecting, wait briefly for the active connection promise
   if (mongoose.connection.readyState === 2) {
-    let retries = 0;
-    const interval = setInterval(() => {
-      retries++;
-      if (mongoose.connection.readyState === 1) {
-        clearInterval(interval);
+    let settled = false;
+    const finish = (connected) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      mongoose.connection.off('connected', onConnect);
+      if (connected && !res.headersSent) {
         return next();
       }
-      if (retries > 25) { // 2.5s wait
-        clearInterval(interval);
-        return res.status(503).json({ error: 'Database is initializing. Please try again in a moment.' });
+      if (!res.headersSent) {
+        return res.status(503).json({
+          error: 'Database is initializing. Please try again in a moment.',
+          code: 'DATABASE_INITIALIZING',
+          retryable: true,
+        });
       }
-    }, 100);
+    };
+    const onConnect = () => finish(true);
+    const timer = setTimeout(() => finish(mongoose.connection.readyState === 1), 3000);
+    mongoose.connection.once('connected', onConnect);
+    res.on('close', () => {
+      settled = true;
+      clearTimeout(timer);
+      mongoose.connection.off('connected', onConnect);
+    });
     return;
   }
 
-  return res.status(503).json({ error: 'Database service unavailable. Please retry shortly.' });
+  // Disconnected / disconnecting: schedule bounded background reconnect and return 503
+  scheduleReconnect();
+  return res.status(503).json({
+    error: 'Database service temporarily unavailable. Reconnecting — please retry shortly.',
+    code: 'DATABASE_UNAVAILABLE',
+    retryable: true,
+  });
 });
 
 // API routes
@@ -194,6 +253,8 @@ let httpServer = null;
 export async function startServer() {
   validateEnv();
   await connectDB();
+  // Safely drop obsolete unique index on plain-text aadhar once MongoDB is connected
+  await Trainee.collection.dropIndex('aadhar_1').catch(() => {});
   await seedDatabase();
   httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Hostel backend running on http://localhost:${PORT}`);

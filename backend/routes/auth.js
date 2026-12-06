@@ -3,11 +3,13 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import { User } from '../models/User.js';
 import { Otp } from '../models/Otp.js';
 import { auth } from '../middleware/auth.js';
 import { bumpRev } from '../models/Meta.js';
 import { getJwtSecret } from '../config/jwt.js';
+import { isDbConnectivityError } from '../config/db.js';
 import {
   sendForgotPasswordEmail,
   sendPasswordResetConfirmationEmail,
@@ -17,6 +19,22 @@ import {
 import { isValidEmail } from '../utils/validators.js';
 
 const router = express.Router();
+
+function dbUnavailable(res) {
+  return res.status(503).json({
+    error: 'Database service is temporarily unavailable. Unable to verify credentials right now. Please try again in a moment.',
+    code: 'DATABASE_UNAVAILABLE',
+    retryable: true,
+  });
+}
+
+function handleAuthError(res, err, context = 'Auth') {
+  console.error(`[${context} Error]:`, err?.message || err);
+  if (isDbConnectivityError(err) || mongoose.connection.readyState !== 1) {
+    return dbUnavailable(res);
+  }
+  return res.status(500).json({ error: err?.message || 'Internal authentication error.' });
+}
 
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -51,10 +69,14 @@ const safeUser = (u) => ({
 // ---------------- Login ----------------
 router.post('/login', loginLimiter, async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return dbUnavailable(res);
+    }
+
     const { username = '', password = '' } = req.body || {};
     const u = await User.findOne({
       username: String(username).trim().toLowerCase(),
-    });
+    }).maxTimeMS(8000);
 
     if (!u || !u.active || !(await bcrypt.compare(String(password), u.passwordHash))) {
       await new Promise((r) => setTimeout(r, 600));
@@ -70,7 +92,7 @@ router.post('/login', loginLimiter, async (req, res) => {
 
     return res.json({ token, user: safeUser(u) });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'Login');
   }
 });
 
@@ -101,7 +123,7 @@ router.post('/me/password', auth, async (req, res) => {
     await bumpRev();
     return res.json({ ok: true, message: 'Password updated successfully.', user: safeUser(u) });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'ChangePassword');
   }
 });
 
@@ -125,7 +147,7 @@ router.get('/auth/verify-reset-token/:token', async (req, res) => {
       user: { id: user.id, name: user.name, username: user.username },
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'VerifyResetToken');
   }
 });
 
@@ -187,7 +209,7 @@ router.post('/auth/forgot-password', resetLimiter, async (req, res) => {
 
     return res.json(genericResponse);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'ForgotPassword');
   }
 });
 
@@ -244,17 +266,21 @@ router.post('/auth/reset-password-with-token', async (req, res) => {
       message: 'Password successfully reset. You can now log in with your new password.',
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'ResetPassword');
   }
 });
 
 // ---------------- Send Login OTP (2FA / Passwordless) ----------------
 router.post('/auth/send-login-otp', loginLimiter, async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return dbUnavailable(res);
+    }
+
     const { username = '', password = '' } = req.body || {};
     const cleanUsername = String(username).trim().toLowerCase();
 
-    const user = await User.findOne({ username: cleanUsername });
+    const user = await User.findOne({ username: cleanUsername }).maxTimeMS(8000);
     if (!user || !user.active) {
       await new Promise((r) => setTimeout(r, 600));
       return res.status(401).json({ error: 'Invalid credentials.' });
@@ -317,13 +343,17 @@ router.post('/auth/send-login-otp', loginLimiter, async (req, res) => {
       message: 'Login verification code sent to your registered email address.',
     });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'SendLoginOtp');
   }
 });
 
 // ---------------- Verify Login OTP ----------------
 router.post('/auth/verify-login-otp', loginLimiter, async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return dbUnavailable(res);
+    }
+
     const { username = '', otp = '' } = req.body || {};
     const cleanUsername = String(username).trim().toLowerCase();
     const cleanOtp = String(otp).trim();
@@ -332,7 +362,7 @@ router.post('/auth/verify-login-otp', loginLimiter, async (req, res) => {
       return res.status(400).json({ error: 'Please enter a valid 6-digit verification code.' });
     }
 
-    const user = await User.findOne({ username: cleanUsername });
+    const user = await User.findOne({ username: cleanUsername }).maxTimeMS(8000);
     if (!user || !user.active || !user.email) {
       return res.status(401).json({ error: 'User not found or inactive.' });
     }
@@ -380,7 +410,7 @@ router.post('/auth/verify-login-otp', loginLimiter, async (req, res) => {
 
     return res.json({ token, user: safeUser(user) });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    return handleAuthError(res, err, 'VerifyLoginOtp');
   }
 });
 

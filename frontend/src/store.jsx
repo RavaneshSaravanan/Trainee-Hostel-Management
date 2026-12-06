@@ -30,6 +30,8 @@ export function StoreProvider({ children }) {
   const timer = useRef(null);
   const dirty = useRef(false);
   const saving = useRef(false);
+  const retryCount = useRef(0);
+  const retryTimer = useRef(null);
   const rev = useRef(0);
   const latest = useRef({});
   latest.current = { db, config, roles, session };
@@ -41,9 +43,9 @@ export function StoreProvider({ children }) {
   }, []);
 
   // Wrappers: any change made by the user marks the data "dirty" so it gets saved.
-  const setDb = (f) => { dirty.current = true; setDbRaw(f); };
-  const setConfig = (f) => { dirty.current = true; setConfigRaw(f); };
-  const setRoles = (f) => { dirty.current = true; setRolesRaw(f); };
+  const setDb = (f) => { retryCount.current = 0; dirty.current = true; setDbRaw(f); };
+  const setConfig = (f) => { retryCount.current = 0; dirty.current = true; setConfigRaw(f); };
+  const setRoles = (f) => { retryCount.current = 0; dirty.current = true; setRolesRaw(f); };
 
   const applyServer = useCallback((s) => {
     rev.current = s.rev;
@@ -95,28 +97,41 @@ export function StoreProvider({ children }) {
     if (saving.current) { setTimeout(flush, 400); return; }
     const { db: d, config: c, roles: r, session: s } = latest.current;
     if (!s) return;
+    if (retryTimer.current) {
+      clearTimeout(retryTimer.current);
+      retryTimer.current = null;
+    }
     saving.current = true; dirty.current = false;
     try {
       const body = { db: d };
       if (s.roleId === SUPER_ROLE) { body.config = c; body.roles = r; }
       const res = await api('/api/state', { method: 'PUT', body });
       rev.current = res.rev;
+      retryCount.current = 0;
       setSyncError('');
       if (!dirty.current) { setDbRaw({ ...EMPTY_DB, ...res.db }); } // pick up rows other devices added
     } catch (e) {
       if (e.status === 401) {
+        retryCount.current = 0;
         dropSession();
       } else if (e.status === 400 || e.status === 403 || e.status === 404 || e.status === 409) {
+        retryCount.current = 0;
         dirty.current = false;
         setSyncError(e.message || 'Validation error');
         notify(e.message || 'Failed to save changes.');
       } else {
-        dirty.current = true;
-        setSyncError(`Server unreachable: ${e.message}`);
-        setTimeout(flush, 5000);
+        retryCount.current += 1;
+        setSyncError(`Database / server sync delayed: ${e.message}`);
+        if (retryCount.current <= 5) {
+          dirty.current = true;
+          const backoffMs = Math.min(60000, 5000 * Math.pow(2, retryCount.current - 1));
+          retryTimer.current = setTimeout(flush, backoffMs);
+        } else {
+          notify('Unable to sync changes right now. Please retry when database connection recovers.');
+        }
       }
     } finally { saving.current = false; }
-  }, [dropSession]);
+  }, [dropSession, notify]);
 
   useEffect(() => {
     if (!dirty.current || !session) return undefined;

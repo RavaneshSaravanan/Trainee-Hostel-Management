@@ -1,5 +1,7 @@
 import express from 'express';
+import mongoose from 'mongoose';
 import { auth, requireSuper } from '../middleware/auth.js';
+import { isDbConnectivityError } from '../config/db.js';
 import { Hostel } from '../models/Hostel.js';
 import { Trainee } from '../models/Trainee.js';
 import { Attendance } from '../models/Attendance.js';
@@ -25,6 +27,43 @@ function sanitizeForSet(obj) {
   if (!obj || typeof obj !== 'object') return {};
   const { _id, __v, createdAt, updatedAt, ...clean } = obj;
   return clean;
+}
+
+function valuesEqual(a, b) {
+  if (a === b) return true;
+  if (a instanceof Date) a = a.toISOString();
+  if (b instanceof Date) b = b.toISOString();
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!valuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+  const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !valuesEqual(a[k], b[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function recordMatchesExisting(existingDoc, incomingData) {
+  if (!existingDoc) return false;
+  for (const k of Object.keys(incomingData)) {
+    const incomingVal = incomingData[k];
+    if (incomingVal === undefined) continue;
+    if (!valuesEqual(existingDoc[k], incomingVal)) return false;
+  }
+  return true;
 }
 
 export async function buildStateForUser(user) {
@@ -140,9 +179,23 @@ router.get(['/rev', '/reviews/summary'], async (req, res) => {
 // GET /api/state (auth)
 router.get('/state', auth, async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database service temporarily unavailable. Please retry shortly.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
     const state = await buildStateForUser(req.user);
     return res.json(state);
   } catch (err) {
+    if (isDbConnectivityError(err) || mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database service timed out or is temporarily unavailable. Please retry shortly.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
     return res.status(500).json({ error: err.message });
   }
 });
@@ -333,166 +386,256 @@ router.delete('/hostels/:hostelId/rooms/:roomNo', auth, requireSuper, async (req
 // PUT /api/state (auth)
 router.put('/state', auth, async (req, res) => {
   try {
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database service temporarily unavailable. Changes could not be saved yet.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
+
     const { db, config, roles } = req.body || {};
     const isSuper = req.user.roleId === SUPER_ROLE;
 
+    // Fetch current snapshot once so unchanged documents (e.g. 500+ trainees with photos) are not needlessly rewritten
+    const [
+      existingHostels,
+      existingTrainees,
+      existingAttendance,
+      existingLeaves,
+      existingOutingVacate,
+      existingResignations,
+      existingRemarks,
+      existingRoomHistory,
+      existingDailySummaries,
+      existingConfigDoc,
+      existingRoleDocs,
+    ] = await Promise.all([
+      Hostel.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      Trainee.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      Attendance.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      Leave.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      OutingVacate.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      Resignation.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      Remark.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      RoomHistory.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      DailySummary.find({}, { _id: 0, __v: 0 }).maxTimeMS(15000).lean(),
+      isSuper && config ? Config.findOne({ key: 'main' }, { _id: 0, __v: 0, key: 0 }).maxTimeMS(10000).lean() : Promise.resolve(null),
+      isSuper && Array.isArray(roles) ? Role.find({}, { _id: 0, __v: 0 }).maxTimeMS(10000).lean() : Promise.resolve(null),
+    ]);
+
+    let anyWrite = false;
+    const wrote = {
+      hostels: false,
+      trainees: false,
+      attendance: false,
+      leaves: false,
+      outingVacate: false,
+      resignations: false,
+      remarks: false,
+      roomHistory: false,
+      dailySummary: false,
+      config: false,
+      roles: false,
+    };
+
     if (db && typeof db === 'object') {
       if (Array.isArray(db.hostels) && db.hostels.length > 0) {
-        // Enforce capacity rule: cannot reduce room capacity below current active occupancy
+        const byId = new Map(existingHostels.map((h) => [h.id, h]));
+        const hostelOps = [];
         for (const h of db.hostels) {
-          if (h && Array.isArray(h.rooms)) {
-            for (const r of h.rooms) {
-              if (r && r.no && r.capacity !== undefined) {
-                if (typeof validateCapacityReduction === 'function') {
+          if (!h || !h.id) continue;
+          const data = sanitizeForSet(h);
+          if (!recordMatchesExisting(byId.get(h.id), data)) {
+            if (Array.isArray(h.rooms)) {
+              for (const r of h.rooms) {
+                if (r && r.no && r.capacity !== undefined && typeof validateCapacityReduction === 'function') {
                   await validateCapacityReduction(h.id || h.name, r.no, r.capacity);
                 }
               }
             }
+            hostelOps.push({
+              updateOne: {
+                filter: { id: h.id },
+                update: { $set: data },
+                upsert: true,
+              },
+            });
           }
         }
-        await Hostel.bulkWrite(
-          db.hostels.filter((h) => h && h.id).map((h) => ({
-            updateOne: {
-              filter: { id: h.id },
-              update: { $set: sanitizeForSet(h) },
-              upsert: true,
-            },
-          }))
-        );
+        if (hostelOps.length > 0) {
+          await Hostel.bulkWrite(hostelOps, { ordered: false });
+          wrote.hostels = true;
+          anyWrite = true;
+        }
       }
 
       if (Array.isArray(db.trainees) && db.trainees.length > 0) {
-        await Trainee.bulkWrite(
-          db.trainees.filter((t) => t && (t.traineeId || t.qrId)).map((t) => {
-            const data = sanitizeForSet(t);
-            if (data.joiningDate && !data.freeStayExpiryDate) {
-              data.freeStayExpiryDate = addThreeCalendarMonths(data.joiningDate);
-            }
+        const byTraineeId = new Map();
+        const byQrId = new Map();
+        for (const ex of existingTrainees) {
+          if (ex.traineeId) byTraineeId.set(ex.traineeId, ex);
+          if (ex.qrId) byQrId.set(ex.qrId, ex);
+        }
+
+        const traineeOps = [];
+        for (const t of db.trainees) {
+          if (!t || (!t.traineeId && !t.qrId)) continue;
+          const data = sanitizeForSet(t);
+          if (data.joiningDate && !data.freeStayExpiryDate) {
+            data.freeStayExpiryDate = addThreeCalendarMonths(data.joiningDate);
+          }
+          const existing = (t.traineeId && byTraineeId.get(t.traineeId)) || (t.qrId && byQrId.get(t.qrId));
+          if (!recordMatchesExisting(existing, data)) {
             const filter = t.traineeId ? { traineeId: t.traineeId } : { qrId: t.qrId };
-            return {
+            traineeOps.push({
               updateOne: {
                 filter,
                 update: { $set: data },
                 upsert: true,
               },
-            };
-          })
-        );
-
-        // State sync completed cleanly without redundant email triggers
+            });
+          }
+        }
+        if (traineeOps.length > 0) {
+          await Trainee.bulkWrite(traineeOps, { ordered: false });
+          wrote.trainees = true;
+          anyWrite = true;
+        }
       }
 
       if (Array.isArray(db.attendance) && db.attendance.length > 0) {
-        await Attendance.bulkWrite(
-          db.attendance.filter((a) => a && (a.traineeId || a.qrId) && a.date).map((a) => {
+        const byKey = new Map();
+        for (const ex of existingAttendance) {
+          const key = ex.traineeId ? `T:${ex.traineeId}:${ex.date}` : `Q:${ex.qrId}:${ex.date}`;
+          byKey.set(key, ex);
+        }
+        const attOps = [];
+        for (const a of db.attendance) {
+          if (!a || (!a.traineeId && !a.qrId) || !a.date) continue;
+          const key = a.traineeId ? `T:${a.traineeId}:${a.date}` : `Q:${a.qrId}:${a.date}`;
+          const data = sanitizeForSet(a);
+          if (!recordMatchesExisting(byKey.get(key), data)) {
             const filter = a.traineeId
               ? { traineeId: a.traineeId, date: a.date }
               : { qrId: a.qrId, date: a.date };
-            return {
+            attOps.push({
               updateOne: {
                 filter,
-                update: { $set: sanitizeForSet(a) },
+                update: { $set: data },
                 upsert: true,
               },
-            };
-          })
-        );
+            });
+          }
+        }
+        if (attOps.length > 0) {
+          await Attendance.bulkWrite(attOps, { ordered: false });
+          wrote.attendance = true;
+          anyWrite = true;
+        }
       }
 
-      if (Array.isArray(db.leaves) && db.leaves.length > 0) {
-        await Leave.bulkWrite(
-          db.leaves.filter((l) => l && l.id).map((l) => ({
-            updateOne: {
-              filter: { id: l.id },
-              update: { $set: sanitizeForSet(l) },
-              upsert: true,
-            },
-          }))
-        );
-      }
+      const diffById = async (items, existingList, Model, keyName) => {
+        if (!Array.isArray(items) || items.length === 0) return;
+        const byId = new Map(existingList.map((doc) => [doc.id, doc]));
+        const ops = [];
+        for (const item of items) {
+          if (!item || !item.id) continue;
+          const data = sanitizeForSet(item);
+          if (!recordMatchesExisting(byId.get(item.id), data)) {
+            ops.push({
+              updateOne: {
+                filter: { id: item.id },
+                update: { $set: data },
+                upsert: true,
+              },
+            });
+          }
+        }
+        if (ops.length > 0) {
+          await Model.bulkWrite(ops, { ordered: false });
+          wrote[keyName] = true;
+          anyWrite = true;
+        }
+      };
 
-      if (Array.isArray(db.outingVacate) && db.outingVacate.length > 0) {
-        await OutingVacate.bulkWrite(
-          db.outingVacate.filter((o) => o && o.id).map((o) => ({
-            updateOne: {
-              filter: { id: o.id },
-              update: { $set: sanitizeForSet(o) },
-              upsert: true,
-            },
-          }))
-        );
-      }
-
-      if (Array.isArray(db.resignations) && db.resignations.length > 0) {
-        await Resignation.bulkWrite(
-          db.resignations.filter((r) => r && r.id).map((r) => ({
-            updateOne: {
-              filter: { id: r.id },
-              update: { $set: sanitizeForSet(r) },
-              upsert: true,
-            },
-          }))
-        );
-      }
-
-      if (Array.isArray(db.remarks) && db.remarks.length > 0) {
-        await Remark.bulkWrite(
-          db.remarks.filter((rm) => rm && rm.id).map((rm) => ({
-            updateOne: {
-              filter: { id: rm.id },
-              update: { $set: sanitizeForSet(rm) },
-              upsert: true,
-            },
-          }))
-        );
-      }
+      await Promise.all([
+        diffById(db.leaves, existingLeaves, Leave, 'leaves'),
+        diffById(db.outingVacate, existingOutingVacate, OutingVacate, 'outingVacate'),
+        diffById(db.resignations, existingResignations, Resignation, 'resignations'),
+        diffById(db.remarks, existingRemarks, Remark, 'remarks'),
+      ]);
 
       if (Array.isArray(db.roomHistory) && db.roomHistory.length > 0) {
-        await RoomHistory.bulkWrite(
-          db.roomHistory.filter((rh) => rh && rh.traineeId).map((rh) => ({
-            updateOne: {
-              filter: {
-                traineeId: rh.traineeId,
-                changeDate: rh.changeDate,
-                newHostel: rh.newHostel,
-                newRoom: rh.newRoom,
-                prevHostel: rh.prevHostel || '',
-                prevRoom: rh.prevRoom || '',
+        const rhKey = (rh) =>
+          `${rh.traineeId}|${rh.changeDate}|${rh.newHostel}|${rh.newRoom}|${rh.prevHostel || ''}|${rh.prevRoom || ''}`;
+        const byRh = new Map(existingRoomHistory.map((rh) => [rhKey(rh), rh]));
+        const rhOps = [];
+        for (const rh of db.roomHistory) {
+          if (!rh || !rh.traineeId) continue;
+          const data = sanitizeForSet(rh);
+          if (!recordMatchesExisting(byRh.get(rhKey(rh)), data)) {
+            rhOps.push({
+              updateOne: {
+                filter: {
+                  traineeId: rh.traineeId,
+                  changeDate: rh.changeDate,
+                  newHostel: rh.newHostel,
+                  newRoom: rh.newRoom,
+                  prevHostel: rh.prevHostel || '',
+                  prevRoom: rh.prevRoom || '',
+                },
+                update: { $set: data },
+                upsert: true,
               },
-              update: { $set: sanitizeForSet(rh) },
-              upsert: true,
-            },
-          }))
-        );
+            });
+          }
+        }
+        if (rhOps.length > 0) {
+          await RoomHistory.bulkWrite(rhOps, { ordered: false });
+          wrote.roomHistory = true;
+          anyWrite = true;
+        }
       }
 
       if (db.dailySummary && typeof db.dailySummary === 'object') {
         const dsList = Array.isArray(db.dailySummary)
           ? db.dailySummary
           : Object.entries(db.dailySummary).map(([date, val]) => ({ date, ...val }));
-
-        const validDs = dsList.filter((ds) => ds && ds.date);
-        if (validDs.length > 0) {
-          await DailySummary.bulkWrite(
-            validDs.map((ds) => ({
+        const byDate = new Map(existingDailySummaries.map((ds) => [ds.date, ds]));
+        const dsOps = [];
+        for (const ds of dsList) {
+          if (!ds || !ds.date) continue;
+          const data = sanitizeForSet(ds);
+          if (!recordMatchesExisting(byDate.get(ds.date), data)) {
+            dsOps.push({
               updateOne: {
                 filter: { date: ds.date },
-                update: { $set: sanitizeForSet(ds) },
+                update: { $set: data },
                 upsert: true,
               },
-            }))
-          );
+            });
+          }
+        }
+        if (dsOps.length > 0) {
+          await DailySummary.bulkWrite(dsOps, { ordered: false });
+          wrote.dailySummary = true;
+          anyWrite = true;
         }
       }
     }
 
     if (isSuper && config && typeof config === 'object') {
-      const mergedConfig = withDefaults(config);
-      await Config.findOneAndUpdate(
-        { key: 'main' },
-        { $set: sanitizeForSet(mergedConfig) },
-        { upsert: true, new: true, setDefaultsOnInsert: true }
-      );
+      const mergedConfig = sanitizeForSet(withDefaults(config));
+      if (!recordMatchesExisting(existingConfigDoc, mergedConfig)) {
+        await Config.findOneAndUpdate(
+          { key: 'main' },
+          { $set: mergedConfig },
+          { upsert: true, new: true, setDefaultsOnInsert: true }
+        );
+        wrote.config = true;
+        anyWrite = true;
+      }
     }
 
     if (isSuper && Array.isArray(roles) && roles.length > 0) {
@@ -500,15 +643,71 @@ router.put('/state', auth, async (req, res) => {
       if (!roleList.some((r) => r.id === SUPER_ROLE)) {
         roleList = [DEFAULT_ROLES[0], ...roleList];
       }
-      await Role.bulkWrite(
-        roleList.filter((r) => r && r.id).map((r) => ({
-          updateOne: {
-            filter: { id: r.id },
-            update: { $set: sanitizeForSet(r) },
-            upsert: true,
-          },
-        }))
-      );
+      const byRole = new Map((existingRoleDocs || []).map((r) => [r.id, r]));
+      const roleOps = [];
+      for (const r of roleList) {
+        if (!r || !r.id) continue;
+        const data = sanitizeForSet(r);
+        if (!recordMatchesExisting(byRole.get(r.id), data)) {
+          roleOps.push({
+            updateOne: {
+              filter: { id: r.id },
+              update: { $set: data },
+              upsert: true,
+            },
+          });
+        }
+      }
+      if (roleOps.length > 0) {
+        await Role.bulkWrite(roleOps, { ordered: false });
+        wrote.roles = true;
+        anyWrite = true;
+      }
+    }
+
+    if (!anyWrite) {
+      // Nothing modified: return current snapshot directly without redundant DB writes/re-reads
+      const rev = await getRev();
+      const dailySummary = {};
+      for (const ds of existingDailySummaries) {
+        if (ds && ds.date) dailySummary[ds.date] = ds;
+      }
+      let outRoles = existingRoleDocs || [];
+      if (!outRoles || outRoles.length === 0) outRoles = DEFAULT_ROLES;
+      else if (!outRoles.some((r) => r.id === SUPER_ROLE)) outRoles = [DEFAULT_ROLES[0], ...outRoles];
+
+      let users = [];
+      if (isSuper) {
+        const userDocs = await User.find({}, { passwordHash: 0, _id: 0, __v: 0 }).maxTimeMS(10000).lean();
+        users = userDocs.map((u) => ({
+          id: u.id,
+          name: u.name,
+          username: u.username,
+          email: u.email || '',
+          mobile: u.mobile || '',
+          roleId: u.roleId,
+          active: u.active,
+        }));
+      }
+
+      const cfgDoc = existingConfigDoc || (await Config.findOne({ key: 'main' }, { _id: 0, __v: 0, key: 0 }).maxTimeMS(10000).lean());
+      return res.json({
+        rev,
+        db: {
+          hostels: existingHostels,
+          trainees: existingTrainees,
+          attendance: existingAttendance,
+          leaves: existingLeaves,
+          outingVacate: existingOutingVacate,
+          resignations: existingResignations,
+          remarks: existingRemarks,
+          roomHistory: existingRoomHistory,
+          dailySummary,
+        },
+        config: withDefaults(cfgDoc || DEFAULT_CONFIG),
+        roles: outRoles,
+        users,
+      });
     }
 
     await bumpRev();
@@ -516,6 +715,13 @@ router.put('/state', auth, async (req, res) => {
     return res.json(updatedState);
   } catch (err) {
     console.error('Error in PUT /api/state:', err?.message || err);
+    if (isDbConnectivityError(err) || mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        error: 'Database connection timed out or is temporarily unavailable. Please try again in a moment.',
+        code: 'DATABASE_UNAVAILABLE',
+        retryable: true,
+      });
+    }
     const status = err.status || err.statusCode || (err.name === 'ValidationError' ? 400 : 500);
     return res.status(status).json({
       error: err.message || 'Failed to save application state',
