@@ -48,7 +48,7 @@ export default function Layout({ children }) {
     <div className="shell">
       <aside className={`sidebar ${open ? 'open' : ''}`}>
         <div className="side-brand">
-          <div className="brand-mark small">{config.logo ? <img src={config.logo} alt="" className="brand-logo" /> : <Icon name="home" size={20} />}</div>
+          <div className="brand-mark small"><img src={config.logo || '/favicon.png'} alt="App Logo" className="brand-logo" /></div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div className="side-brand-title">{config.appName}</div>
             <div className="side-brand-sub">{config.appSub}</div>

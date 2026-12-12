@@ -374,7 +374,7 @@ export function StoreProvider({ children }) {
   };
 
   // Allocate room and activate an approved trainee (QR already exists).
-  const approveTrainee = async (traineeId, hostel, room) => {
+  const approveTrainee = async (traineeId, hostel, room, { requireUnallocated = false } = {}) => {
     const target = db.trainees.find((t) => t.traineeId === traineeId);
     if (target && target.approvalStatus === 'REJECTED') {
       notify('Room allocation denied: Trainee registration is rejected.');
@@ -384,11 +384,15 @@ export function StoreProvider({ children }) {
       notify('Room allocation denied: Trainee must be approved first.');
       return false;
     }
+    if (requireUnallocated && target && target.roomNo) {
+      notify(`Duplicate allotment blocked: ${target.name} is already allotted Room ${target.roomNo} in ${target.hostel}.`);
+      return false;
+    }
 
     try {
       const res = await api('/api/approval/allocate-room', {
         method: 'POST',
-        body: { traineeId, hostel, roomNo: room },
+        body: { traineeId, hostel, roomNo: room, requireUnallocated },
       });
 
       setDb((p) => {

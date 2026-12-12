@@ -275,7 +275,8 @@ router.put('/trainees/:id', auth, async (req, res) => {
       updatedFieldsList.push('dob');
     }
     if (body.gender !== undefined) {
-      trainee.gender = String(body.gender).trim().toUpperCase();
+      const gUpper = String(body.gender).trim().toUpperCase();
+      trainee.gender = gUpper === 'MALE' ? 'Male' : gUpper === 'FEMALE' ? 'Female' : String(body.gender).trim();
       updatedFieldsList.push('gender');
     }
     if (body.qualification !== undefined) {
@@ -283,7 +284,8 @@ router.put('/trainees/:id', auth, async (req, res) => {
       updatedFieldsList.push('qualification');
     }
     if (body.food !== undefined) {
-      trainee.food = String(body.food).trim().toUpperCase();
+      const fUpper = String(body.food).trim().toUpperCase();
+      trainee.food = fUpper === 'NON-VEG' || fUpper === 'NON VEG' || fUpper === 'NONVEG' ? 'NON-VEG' : fUpper === 'VEG' ? 'VEG' : fUpper;
       updatedFieldsList.push('food');
     }
     if (body.address1 !== undefined) {

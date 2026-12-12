@@ -112,6 +112,27 @@ export default function Dashboard() {
     ? Math.round((presentToday / activeInHostel) * 100)
     : 100;
 
+  // Food Preference & Gender statistics (dynamic from filtered trainee records, safely handling legacy values)
+  const eligibleDemographics = ts.filter(
+    (t) => !['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus)
+  );
+  const vegCount = eligibleDemographics.filter((t) => {
+    const fVal = String(t.food || '').trim().toUpperCase();
+    return fVal === 'VEG';
+  }).length;
+  const nonVegCount = eligibleDemographics.filter((t) => {
+    const fVal = String(t.food || '').trim().toUpperCase();
+    return fVal === 'NON-VEG' || fVal === 'NON VEG' || fVal === 'NONVEG';
+  }).length;
+  const maleCount = eligibleDemographics.filter((t) => {
+    const gVal = String(t.gender || '').trim().toUpperCase();
+    return gVal === 'MALE' || gVal === 'M';
+  }).length;
+  const femaleCount = eligibleDemographics.filter((t) => {
+    const gVal = String(t.gender || '').trim().toUpperCase();
+    return gVal === 'FEMALE' || gVal === 'F';
+  }).length;
+
   // Live Operational Metrics for Tiles
   const metrics = [
     { label: 'Total Registered Trainees', value: ts.length, icon: 'users', color: '#5B21B6' },
@@ -123,6 +144,10 @@ export default function Dashboard() {
     { label: 'Overall Occupancy Rate', value: `${overallOccupancyRate}%`, icon: 'bar', color: overallOccupancyRate >= 90 ? '#DC2626' : '#7C3AED' },
     { label: 'Free Trainees', value: freeStayActive, icon: 'users', color: '#8B5CF6' },
     { label: 'Paid Trainees', value: paidStayActive, icon: 'checkSquare', color: '#16A34A' },
+    { label: 'Veg Trainees', value: vegCount, icon: 'check', color: '#16A34A' },
+    { label: 'Non-Veg Trainees', value: nonVegCount, icon: 'users', color: '#EA580C' },
+    { label: 'Male Trainees', value: maleCount, icon: 'users', color: '#2563EB' },
+    { label: 'Female Trainees', value: femaleCount, icon: 'users', color: '#DB2777' },
     { label: 'Present Today', value: presentToday, icon: 'check', color: '#16A34A' },
     { label: 'Absent Today', value: absentToday, icon: 'x', color: '#DC2626' },
     { label: 'On Leave / Outing', value: activeOnLeaveOuting, icon: 'calendarX', color: '#6366F1' },

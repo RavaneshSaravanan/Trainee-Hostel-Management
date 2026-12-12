@@ -47,7 +47,7 @@ function RoomPicker({ hostel, setHostel, room, setRoom, currentTraineeId }) {
 }
 
 /** Allocate hostel & room to an approved trainee. */
-export function ApproveModal({ trainee, onClose }) {
+export function ApproveModal({ trainee, onClose, stayInRoomManagement = false }) {
   const { approveTrainee, notify, navigate } = useStore();
   const [hostel, setHostel] = useState('');
   const [room, setRoom] = useState('');
@@ -55,13 +55,16 @@ export function ApproveModal({ trainee, onClose }) {
 
   const isRejected = trainee.approvalStatus === 'REJECTED' || trainee.hostelStatus === 'REJECTED';
   const isPending = trainee.approvalStatus === 'PENDING_APPROVAL' || trainee.hostelStatus === 'PENDING REVIEW';
+  const alreadyAllocated = Boolean(trainee.roomNo);
 
   return (
     <Modal
       title={isRejected ? 'Room Allocation Blocked' : 'Allocate Room & Bed'}
       onClose={onClose}
-      submitLabel={isRejected || isPending ? undefined : submitting ? 'Allocating…' : 'Confirm Room Allocation'}
+      submitLabel={isRejected || isPending || alreadyAllocated ? undefined : submitting ? 'Allocating…' : 'Confirm Room Allocation'}
+      submitDisabled={submitting}
       onSubmit={async () => {
+        if (submitting) return;
         if (isRejected) {
           notify('Cannot allocate room: Trainee is rejected.');
           return;
@@ -70,16 +73,22 @@ export function ApproveModal({ trainee, onClose }) {
           notify('Cannot allocate room: Trainee must be approved first.');
           return;
         }
+        if (alreadyAllocated) {
+          notify(`Trainee already has an assigned room (${trainee.hostel} · Room ${trainee.roomNo}).`);
+          return;
+        }
         if (!hostel || !room) {
           notify('Please select both a hostel and room number.');
           return;
         }
         setSubmitting(true);
-        const ok = await approveTrainee(trainee.traineeId, hostel, room);
+        const ok = await approveTrainee(trainee.traineeId, hostel, room, { requireUnallocated: true });
         setSubmitting(false);
         if (ok) {
           onClose();
-          navigate('trainee-profile', { id: trainee.traineeId });
+          if (!stayInRoomManagement) {
+            navigate('trainee-profile', { id: trainee.traineeId });
+          }
         }
       }}
     >
@@ -117,6 +126,13 @@ export function ApproveModal({ trainee, onClose }) {
           >
             Open Review
           </button>
+        </div>
+      ) : alreadyAllocated ? (
+        <div className="alert-banner bad" style={{ margin: 0 }}>
+          <Icon name="alert" size={18} />
+          <div className="alert-text">
+            <strong>Already Allocated:</strong> {trainee.name} is already assigned to {trainee.hostel || 'Hostel'} · Room {trainee.roomNo}. Use Move / Change Room to transfer beds.
+          </div>
         </div>
       ) : (
         <RoomPicker

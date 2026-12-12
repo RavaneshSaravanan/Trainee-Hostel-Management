@@ -3,6 +3,7 @@ import { auth, requireSuper } from '../middleware/auth.js';
 import { OutingVacate } from '../models/OutingVacate.js';
 import { Leave } from '../models/Leave.js';
 import { Resignation } from '../models/Resignation.js';
+import { Remark } from '../models/Remark.js';
 import { Trainee } from '../models/Trainee.js';
 import { bumpRev } from '../models/Meta.js';
 import { todayStr } from '../utils/dates.js';
@@ -31,12 +32,12 @@ export function calculateDuration(outDate, outTime, inDate, inTime) {
   }
 }
 
-async function getNextRecordId(model, prefix) {
-  const last = await model.findOne({ id: new RegExp(`^${prefix}-`) }).sort({ createdAt: -1 }).lean();
+export async function getNextRecordId(model, prefix) {
+  const docs = await model.find({ id: new RegExp(`^${prefix}-\\d+$`) }, 'id').lean();
   let max = 0;
-  if (last && last.id) {
-    const part = parseInt(last.id.split('-').pop(), 10);
-    if (!isNaN(part)) max = part;
+  for (const d of docs) {
+    const part = parseInt(String(d.id || '').split('-').pop(), 10);
+    if (Number.isFinite(part) && part > max) max = part;
   }
   const next = max + 1;
   return `${prefix}-${String(next).padStart(4, '0')}`;
@@ -45,7 +46,16 @@ async function getNextRecordId(model, prefix) {
 // ---------------- 1. OUTING: Departure (OUT) ----------------
 router.post('/records/outing/out', auth, async (req, res) => {
   try {
-    const { traineeId = '', qrOrId = '', outDate = todayStr(), outTime = '', purpose = '', reason = '', remarks = '' } = req.body || {};
+    const {
+      traineeId = '',
+      qrOrId = '',
+      outDate = todayStr(),
+      outTime = '',
+      expectedReturnTime = '',
+      purpose = '',
+      reason = '',
+      remarks = '',
+    } = req.body || {};
     const cleanId = String(traineeId || qrOrId).trim().toUpperCase();
 
     if (!cleanId) return res.status(400).json({ error: 'Trainee ID or QR ID is required.' });
@@ -91,6 +101,7 @@ router.post('/records/outing/out', auth, async (req, res) => {
       reason: reason || purpose || 'Outing',
       outDate,
       outTime,
+      expectedReturnTime: String(expectedReturnTime || '').trim(),
       inDate: '',
       inTime: '',
       duration: '',
@@ -99,6 +110,7 @@ router.post('/records/outing/out', auth, async (req, res) => {
       fromDate: outDate,
       status: 'APPROVED',
       remarks,
+      submissionSource: 'ADMIN',
       recordedBy: req.user ? `${req.user.name} (${req.user.roleId})` : 'System',
     });
 
@@ -158,6 +170,7 @@ router.post('/records/outing/in', auth, async (req, res) => {
     record.isCompleted = true;
     record.expectedReturn = inDate;
     if (remarks) {
+      record.returnRemarks = String(remarks).trim();
       record.remarks = record.remarks ? `${record.remarks}; ${remarks}` : remarks;
     }
     record.closedBy = req.user ? `${req.user.name} (${req.user.roleId})` : 'System';
@@ -189,6 +202,8 @@ router.post('/records/leave/out', auth, async (req, res) => {
       qrOrId = '',
       outDate = todayStr(),
       outTime = '',
+      expectedReturnDate = '',
+      expectedReturnTime = '',
       leaveType = 'Casual Leave',
       reason = '',
       remarks = '',
@@ -236,16 +251,19 @@ router.post('/records/leave/out', auth, async (req, res) => {
       reason: reason || leaveType,
       outDate,
       outTime,
+      expectedReturnDate: String(expectedReturnDate || '').trim(),
+      expectedReturnTime: String(expectedReturnTime || '').trim(),
       inDate: '',
       inTime: '',
       duration: '',
       isCompleted: false,
       fromDate: outDate,
-      toDate: outDate,
+      toDate: expectedReturnDate || outDate,
       days: 1,
       status: 'APPROVED',
       remarks,
       leaveDate: outDate,
+      submissionSource: 'ADMIN',
       recordedBy: req.user ? `${req.user.name} (${req.user.roleId})` : 'System',
     });
 
@@ -306,6 +324,7 @@ router.post('/records/leave/in', auth, async (req, res) => {
     record.days = days;
     record.isCompleted = true;
     if (remarks) {
+      record.returnRemarks = String(remarks).trim();
       record.remarks = record.remarks ? `${record.remarks}; ${remarks}` : remarks;
     }
     record.closedBy = req.user ? `${req.user.name} (${req.user.roleId})` : 'System';
@@ -474,6 +493,101 @@ router.delete('/records/resignation/:id', auth, requireSuper, async (req, res) =
       ok: true,
       message: `Resignation record "${cleanId}" deleted successfully.`,
       id: cleanId,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- 9. COMPLAINTS / REMARKS: List & Update Status / Resolution ----------------
+const VALID_COMPLAINT_STATUSES = ['OPEN', 'IN PROGRESS', 'RESOLVED', 'CLOSED'];
+
+router.get('/records/complaints', auth, async (req, res) => {
+  try {
+    const { q = '', status = '', from = '', to = '', traineeId = '', type = '' } = req.query || {};
+    const query = {};
+    if (traineeId) query.traineeId = String(traineeId).trim().toUpperCase();
+    if (type) query.type = String(type).trim().toUpperCase();
+    if (status) query.status = String(status).trim().toUpperCase();
+    if (from || to) {
+      query.date = {};
+      if (from) query.date.$gte = String(from).trim();
+      if (to) query.date.$lte = String(to).trim();
+    }
+
+    let records = await Remark.find(query).sort({ date: -1, createdAt: -1 }).lean();
+    const lc = String(q || '').trim().toLowerCase();
+    if (lc) {
+      records = records.filter((r) =>
+        [r.id, r.complaintId, r.traineeId, r.traineeName, r.category, r.text, r.description]
+          .some((v) => String(v || '').toLowerCase().includes(lc))
+      );
+    }
+    return res.json({ ok: true, records });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+router.put('/records/complaints/:id', auth, async (req, res) => {
+  try {
+    const cleanId = String(req.params.id || '').trim();
+    if (!cleanId) return res.status(400).json({ error: 'Complaint/Remark ID is required.' });
+
+    const record = await Remark.findOne({ $or: [{ id: cleanId }, { complaintId: cleanId }] });
+    if (!record) {
+      return res.status(404).json({ error: `Complaint record "${cleanId}" not found.` });
+    }
+
+    const { status, actionTaken, resolutionRemarks, text, category } = req.body || {};
+    const actorLabel = req.user ? `${req.user.name} (${req.user.roleId})` : 'System';
+
+    let nextStatus = record.status || 'OPEN';
+    if (status !== undefined) {
+      const normalized = String(status).trim().toUpperCase();
+      if (!VALID_COMPLAINT_STATUSES.includes(normalized)) {
+        return res.status(400).json({
+          error: `Invalid complaint status "${status}". Allowed: Open, In Progress, Resolved, Closed.`,
+        });
+      }
+      nextStatus = normalized;
+      record.status = normalized;
+    }
+
+    const resRemark = resolutionRemarks !== undefined ? resolutionRemarks : actionTaken;
+    if (resRemark !== undefined) {
+      const cleanRes = String(resRemark || '').trim();
+      record.actionTaken = cleanRes;
+      record.resolutionRemarks = cleanRes;
+    }
+
+    if (text !== undefined && String(text).trim()) {
+      const cleanDesc = String(text).trim();
+      record.text = cleanDesc;
+      record.description = cleanDesc;
+    }
+
+    if (category !== undefined) {
+      record.category = String(category || '').trim();
+    }
+
+    if (!Array.isArray(record.history)) {
+      record.history = [];
+    }
+    record.history.push({
+      status: nextStatus,
+      remarks: (resRemark !== undefined ? String(resRemark || '').trim() : '') || `Status updated to ${nextStatus}`,
+      updatedBy: actorLabel,
+      updatedAt: new Date(),
+    });
+
+    await record.save();
+    await bumpRev();
+
+    return res.json({
+      ok: true,
+      message: `Complaint ${record.complaintId || record.id} updated to ${record.status}.`,
+      record,
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });

@@ -56,7 +56,7 @@ export default function Login() {
       <div className="login-card">
         <div className="login-brand">
           <div className="brand-mark">
-            {config.logo ? <img src={config.logo} alt="" className="brand-logo" /> : <Icon name="home" size={26} />}
+            <img src={config.logo || '/favicon.png'} alt="App Logo" className="brand-logo" />
           </div>
           <div>
             <div className="brand-title">{config.appName}</div>

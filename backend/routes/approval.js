@@ -745,13 +745,14 @@ async function handleRoomAllocation(req, res) {
   try {
     const rawId = req.params.traineeId || req.body.traineeId || '';
     const cleanId = String(rawId).trim().toUpperCase();
-    const { hostel = '', roomNo = '' } = req.body || {};
+    const { hostel = '', roomNo = '', requireUnallocated = false } = req.body || {};
 
     const allocResult = await allocateTraineeToRoom({
       traineeId: cleanId,
       hostelNameOrId: hostel,
       roomNo,
       actorName: req.user ? req.user.name : 'System',
+      requireUnallocated: Boolean(requireUnallocated),
     });
 
     return res.json(allocResult);

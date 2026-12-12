@@ -9,10 +9,14 @@ import { getJwtSecret } from '../config/jwt.js';
 import { Trainee } from '../models/Trainee.js';
 import { Otp } from '../models/Otp.js';
 import { User } from '../models/User.js';
+import { Leave } from '../models/Leave.js';
+import { OutingVacate } from '../models/OutingVacate.js';
+import { Remark } from '../models/Remark.js';
 import { bumpRev } from '../models/Meta.js';
 import { DEFAULT_CONFIG, withDefaults } from '../defaults.js';
 import { nextId, todayStr } from '../utils/dates.js';
 import { addThreeCalendarMonths } from '../utils/validity.js';
+import { calculateDuration, getNextRecordId } from './recordsRoutes.js';
 import {
   sendApprovalRequestEmail,
   sendRegistrationOtpEmail,
@@ -68,6 +72,53 @@ const otpLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
+
+const qrLookupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  message: { error: 'Too many Trainee ID lookups. Please wait a few minutes and try again.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const qrSubmitLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { error: 'Too many QR form submissions. Please wait a few minutes and try again.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const INDIAN_STATES_AND_UTS = [
+  'Andhra Pradesh', 'Arunachal Pradesh', 'Assam', 'Bihar', 'Chhattisgarh', 'Goa',
+  'Gujarat', 'Haryana', 'Himachal Pradesh', 'Jharkhand', 'Karnataka', 'Kerala',
+  'Madhya Pradesh', 'Maharashtra', 'Manipur', 'Meghalaya', 'Mizoram', 'Nagaland',
+  'Odisha', 'Punjab', 'Rajasthan', 'Sikkim', 'Tamil Nadu', 'Telangana', 'Tripura',
+  'Uttar Pradesh', 'Uttarakhand', 'West Bengal',
+  'Andaman and Nicobar Islands', 'Chandigarh', 'Dadra and Nagar Haveli and Daman and Diu',
+  'Delhi', 'Jammu and Kashmir', 'Ladakh', 'Lakshadweep', 'Puducherry',
+];
+
+function normalizeIndianState(rawState) {
+  const clean = String(rawState || '').trim();
+  if (!clean) return '';
+  const match = INDIAN_STATES_AND_UTS.find((s) => s.toLowerCase() === clean.toLowerCase());
+  return match || clean;
+}
+
+function isValidIndianState(rawState) {
+  const clean = String(rawState || '').trim();
+  if (!clean) return false;
+  return INDIAN_STATES_AND_UTS.some((s) => s.toLowerCase() === clean.toLowerCase());
+}
+
+function normalizeFoodPreference(rawFood) {
+  const upper = String(rawFood || '').trim().toUpperCase();
+  if (!upper) return 'VEG';
+  if (upper === 'NON-VEG' || upper === 'NON VEG' || upper === 'NONVEG') return 'NON-VEG';
+  if (upper === 'VEG') return 'VEG';
+  return upper;
+}
 
 async function getConfig() {
   try {
@@ -578,10 +629,25 @@ router.post('/public/register', registerLimiter, async (req, res) => {
     }
 
     // 6. Mandatory Gender
-    const gender = String(d.gender || '').trim();
-    if (!gender) {
+    const rawGender = String(d.gender || '').trim();
+    if (!rawGender) {
       return res.status(400).json({ error: 'This field is required.', field: 'gender' });
     }
+    const genderUpper = rawGender.toUpperCase();
+    const gender = genderUpper === 'MALE' ? 'Male' : genderUpper === 'FEMALE' ? 'Female' : rawGender;
+
+    // 6b. Food Preference (Veg / Non-Veg)
+    const food = normalizeFoodPreference(d.food);
+    if (!['VEG', 'NON-VEG'].includes(food)) {
+      return res.status(400).json({ error: 'Food preference must be Veg or Non-Veg.', field: 'food' });
+    }
+
+    // 6c. State validation (if provided, must match official 28 States / 8 Union Territories)
+    const rawState = String(d.state || '').trim();
+    if (rawState && !isValidIndianState(rawState)) {
+      return res.status(400).json({ error: 'Please select a valid Indian State or Union Territory.', field: 'state' });
+    }
+    const normalizedState = normalizeIndianState(rawState);
 
     // 7. Mandatory Guardian Contact
     const guardianContact = String(d.guardianContact || '').trim();
@@ -661,6 +727,8 @@ router.post('/public/register', registerLimiter, async (req, res) => {
     clean.mobile = mobile;
     clean.dob = dob;
     clean.gender = gender;
+    clean.food = food;
+    clean.state = normalizedState;
     clean.guardianName = guardianName;
     clean.guardianContact = guardianContact;
     clean.joiningDate = joiningDate;
@@ -785,6 +853,609 @@ router.post('/public/register', registerLimiter, async (req, res) => {
       });
     }
     return res.status(500).json({ error: err.message });
+  }
+});
+
+// ================================================================================
+// PUBLIC QR SELF-SERVICE WORKFLOWS (Leave IN/OUT, Outing IN/OUT, Complaint)
+// Trainee ID lookup + Name confirmation (NO OTP / NO Password) with signed tokens
+// ================================================================================
+const VALID_QR_FORM_TYPES = ['leave', 'outing', 'complaint'];
+
+function buildQrIdFilter(trainee) {
+  const clauses = [];
+  if (trainee.traineeId) clauses.push({ traineeId: trainee.traineeId });
+  if (trainee.qrId) clauses.push({ qrId: trainee.qrId });
+  return clauses.length > 0 ? { $or: clauses } : { _id: null };
+}
+
+async function verifyQrConfirmToken(confirmToken, expectedFormType) {
+  const raw = String(confirmToken || '').trim();
+  if (!raw) {
+    const err = new Error('Trainee verification session is required. Please enter and confirm your Trainee ID first.');
+    err.status = 401;
+    throw err;
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(raw, getSecret());
+  } catch {
+    const err = new Error('Your confirmation session has expired. Please enter and confirm your Trainee ID again.');
+    err.status = 401;
+    throw err;
+  }
+
+  if (
+    decoded.purpose !== 'qr-self-service-confirmed' ||
+    decoded.confirmed !== true ||
+    decoded.formType !== expectedFormType ||
+    !decoded.sub
+  ) {
+    const err = new Error('Invalid Trainee confirmation token for this form.');
+    err.status = 403;
+    throw err;
+  }
+
+  const trainee = await Trainee.findById(decoded.sub);
+  if (!trainee || trainee.hostelStatus === 'REJECTED' || trainee.approvalStatus === 'REJECTED') {
+    const err = new Error('Trainee record could not be verified.');
+    err.status = 404;
+    throw err;
+  }
+
+  return trainee;
+}
+
+// 1. Lookup Trainee ID (returns ONLY Trainee Name + signed lookupToken)
+router.post('/public/qr/lookup', qrLookupLimiter, async (req, res) => {
+  try {
+    const rawId = String(req.body?.traineeId || '').trim();
+    const formType = String(req.body?.formType || '').trim().toLowerCase();
+
+    if (!VALID_QR_FORM_TYPES.includes(formType)) {
+      return res.status(400).json({ error: 'Invalid form type.' });
+    }
+    if (!rawId) {
+      return res.status(400).json({ error: 'Please enter your Trainee ID.' });
+    }
+
+    const rx = new RegExp(`^${escapeRegex(rawId)}$`, 'i');
+    const trainee = await Trainee.findOne({
+      $or: [{ traineeId: rawId.toUpperCase() }, { traineeId: rx }],
+    }).lean();
+
+    if (!trainee || trainee.hostelStatus === 'REJECTED' || trainee.approvalStatus === 'REJECTED') {
+      return res.status(404).json({ error: 'Invalid Trainee ID. Please check and try again.' });
+    }
+
+    const lookupToken = jwt.sign(
+      {
+        purpose: 'qr-self-service-lookup',
+        sub: String(trainee._id),
+        traineeId: trainee.traineeId,
+        formType,
+      },
+      getSecret(),
+      { expiresIn: '15m' }
+    );
+
+    return res.json({
+      ok: true,
+      traineeName: trainee.name,
+      lookupToken,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Confirm Trainee Name -> issues short-lived signed confirmToken bound to MongoDB trainee._id
+router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
+  try {
+    const lookupToken = String(req.body?.lookupToken || '').trim();
+    const formType = String(req.body?.formType || '').trim().toLowerCase();
+
+    if (!VALID_QR_FORM_TYPES.includes(formType)) {
+      return res.status(400).json({ error: 'Invalid form type.' });
+    }
+    if (!lookupToken) {
+      return res.status(400).json({ error: 'Lookup token is required. Please enter your Trainee ID again.' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(lookupToken, getSecret());
+    } catch {
+      return res.status(401).json({ error: 'Lookup session expired. Please enter your Trainee ID again.' });
+    }
+
+    if (decoded.purpose !== 'qr-self-service-lookup' || decoded.formType !== formType || !decoded.sub) {
+      return res.status(403).json({ error: 'Invalid lookup token.' });
+    }
+
+    const trainee = await Trainee.findById(decoded.sub).lean();
+    if (!trainee || trainee.hostelStatus === 'REJECTED' || trainee.approvalStatus === 'REJECTED') {
+      return res.status(404).json({ error: 'Invalid Trainee ID. Please check and try again.' });
+    }
+
+    const confirmToken = jwt.sign(
+      {
+        purpose: 'qr-self-service-confirmed',
+        confirmed: true,
+        sub: String(trainee._id),
+        traineeId: trainee.traineeId,
+        formType,
+      },
+      getSecret(),
+      { expiresIn: '20m' }
+    );
+
+    let activeLeave = null;
+    let activeOuting = null;
+    if (formType === 'leave') {
+      const open = await Leave.findOne({
+        $and: [
+          buildQrIdFilter(trainee),
+          { isCompleted: false },
+          { $or: [{ inTime: '' }, { inTime: { $exists: false } }] },
+        ],
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+      if (open) {
+        activeLeave = {
+          id: open.id,
+          outDate: open.outDate || open.fromDate || '',
+          outTime: open.outTime || '',
+          expectedReturnDate: open.expectedReturnDate || '',
+          expectedReturnTime: open.expectedReturnTime || '',
+          reason: open.reason || '',
+        };
+      }
+    } else if (formType === 'outing') {
+      const open = await OutingVacate.findOne({
+        $and: [
+          buildQrIdFilter(trainee),
+          { type: 'OUTING' },
+          { isCompleted: false },
+          { $or: [{ inTime: '' }, { inTime: { $exists: false } }] },
+        ],
+      })
+        .sort({ createdAt: -1 })
+        .lean();
+      if (open) {
+        activeOuting = {
+          id: open.id,
+          outDate: open.outDate || open.date || '',
+          outTime: open.outTime || '',
+          expectedReturnTime: open.expectedReturnTime || '',
+          reason: open.reason || open.purpose || '',
+        };
+      }
+    }
+
+    return res.json({
+      ok: true,
+      confirmToken,
+      trainee: {
+        traineeId: trainee.traineeId || '',
+        traineeName: trainee.name,
+        roomNo: trainee.roomNo || '',
+        hostel: trainee.hostel || '',
+      },
+      activeLeave,
+      activeOuting,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Public Leave IN / OUT Submission
+router.post('/public/qr/leave', qrSubmitLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const trainee = await verifyQrConfirmToken(body.confirmToken, 'leave');
+    const action = String(body.action || '').trim().toUpperCase();
+
+    if (!['OUT', 'IN'].includes(action)) {
+      return res.status(400).json({ error: 'Please select Leave Out or Leave In.' });
+    }
+
+    const openClause = {
+      $and: [
+        {
+          $or: [
+            ...(trainee.traineeId ? [{ traineeId: trainee.traineeId }] : []),
+            ...(trainee.qrId ? [{ qrId: trainee.qrId }] : []),
+          ],
+        },
+        { isCompleted: false },
+        { $or: [{ inTime: '' }, { inTime: { $exists: false } }] },
+      ],
+    };
+
+    if (action === 'OUT') {
+      const existingOpen = await Leave.findOne(openClause);
+      if (existingOpen) {
+        return res.status(409).json({
+          error: `Duplicate submission blocked: You already have an active Leave Out record (${existingOpen.id} on ${existingOpen.outDate} ${existingOpen.outTime}). Please submit Leave In first.`,
+          openRecordId: existingOpen.id,
+        });
+      }
+
+      const outDate = String(body.outDate || '').trim();
+      const outTime = String(body.outTime || '').trim();
+      const expectedReturnDate = String(body.expectedReturnDate || '').trim();
+      const expectedReturnTime = String(body.expectedReturnTime || '').trim();
+      const reason = String(body.reason || '').trim();
+      const remarks = String(body.remarks || '').trim();
+      const roomNo = trainee.roomNo || String(body.roomNo || '').trim();
+
+      if (!outDate || !outTime) {
+        return res.status(400).json({ error: 'Leave Date and Leave Time are required.' });
+      }
+      if (!expectedReturnDate || !expectedReturnTime) {
+        return res.status(400).json({ error: 'Expected Return Date and Expected Return Time are required.' });
+      }
+      if (new Date(`${expectedReturnDate}T${expectedReturnTime}`) < new Date(`${outDate}T${outTime}`)) {
+        return res.status(400).json({ error: 'Expected Return Date and Time cannot be before Leave Date and Time.' });
+      }
+      if (!reason) {
+        return res.status(400).json({ error: 'Reason for Leave is required.' });
+      }
+
+      const id = await getNextRecordId(Leave, 'LV');
+      const record = await Leave.create({
+        id,
+        traineeId: trainee.traineeId || '',
+        qrId: trainee.qrId || '',
+        traineeName: trainee.name,
+        hostel: trainee.hostel || '',
+        roomNo,
+        leaveType: String(body.leaveType || 'Casual Leave').trim() || 'Casual Leave',
+        reason,
+        outDate,
+        outTime,
+        expectedReturnDate,
+        expectedReturnTime,
+        inDate: '',
+        inTime: '',
+        duration: '',
+        isCompleted: false,
+        fromDate: outDate,
+        toDate: expectedReturnDate,
+        days: 1,
+        status: 'APPROVED',
+        remarks,
+        leaveDate: outDate,
+        submissionSource: 'QR_SELF_SERVICE',
+        recordedBy: `${trainee.name} (QR Self-Service)`,
+      });
+
+      trainee.hostelStatus = 'ON LEAVE';
+      await trainee.save();
+      await bumpRev();
+
+      return res.status(201).json({
+        ok: true,
+        action: 'OUT',
+        message: `Leave Out submitted successfully (${record.id}). Your hostel status is now ON LEAVE.`,
+        record: {
+          id: record.id,
+          traineeId: record.traineeId,
+          traineeName: record.traineeName,
+          outDate: record.outDate,
+          outTime: record.outTime,
+          expectedReturnDate: record.expectedReturnDate,
+          expectedReturnTime: record.expectedReturnTime,
+        },
+      });
+    }
+
+    // action === 'IN'
+    const activeLeave = await Leave.findOne(openClause).sort({ createdAt: -1 });
+    if (!activeLeave) {
+      return res.status(400).json({
+        error: 'No active Leave Out record found. Leave In cannot be submitted without an open Leave Out.',
+      });
+    }
+
+    const inDate = String(body.inDate || '').trim();
+    const inTime = String(body.inTime || '').trim();
+    const remarks = String(body.remarks || '').trim();
+
+    if (!inDate || !inTime) {
+      return res.status(400).json({ error: 'Actual Return Date and Actual Return Time are required.' });
+    }
+
+    const startDt = new Date(`${activeLeave.outDate || activeLeave.fromDate}T${activeLeave.outTime || '00:00'}`);
+    const endDt = new Date(`${inDate}T${inTime}`);
+    if (isNaN(endDt.getTime()) || endDt < startDt) {
+      return res.status(400).json({ error: 'Actual Return Date and Time cannot be before Leave Departure Date and Time.' });
+    }
+
+    const duration = calculateDuration(
+      activeLeave.outDate || activeLeave.fromDate,
+      activeLeave.outTime || '00:00',
+      inDate,
+      inTime
+    );
+    const dayMs = 24 * 60 * 60 * 1000;
+    const days = Math.max(
+      1,
+      Math.round((new Date(inDate) - new Date(activeLeave.outDate || activeLeave.fromDate)) / dayMs) + 1
+    );
+
+    activeLeave.inDate = inDate;
+    activeLeave.inTime = inTime;
+    activeLeave.duration = duration;
+    activeLeave.toDate = inDate;
+    activeLeave.days = days;
+    activeLeave.isCompleted = true;
+    if (remarks) {
+      activeLeave.returnRemarks = remarks;
+      activeLeave.remarks = activeLeave.remarks ? `${activeLeave.remarks}; Return: ${remarks}` : remarks;
+    }
+    activeLeave.closedBy = `${trainee.name} (QR Self-Service)`;
+    await activeLeave.save();
+
+    trainee.hostelStatus = 'ACTIVE';
+    await trainee.save();
+    await bumpRev();
+
+    return res.json({
+      ok: true,
+      action: 'IN',
+      message: `Leave In recorded successfully (${activeLeave.id}). Duration: ${duration}. Status restored to ACTIVE.`,
+      record: {
+        id: activeLeave.id,
+        traineeId: activeLeave.traineeId,
+        traineeName: activeLeave.traineeName,
+        inDate: activeLeave.inDate,
+        inTime: activeLeave.inTime,
+        duration: activeLeave.duration,
+      },
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// 4. Public Outing IN / OUT Submission
+router.post('/public/qr/outing', qrSubmitLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const trainee = await verifyQrConfirmToken(body.confirmToken, 'outing');
+    const action = String(body.action || '').trim().toUpperCase();
+
+    if (!['OUT', 'IN'].includes(action)) {
+      return res.status(400).json({ error: 'Please select Outing Out or Outing In.' });
+    }
+
+    const openClause = {
+      $and: [
+        {
+          $or: [
+            ...(trainee.traineeId ? [{ traineeId: trainee.traineeId }] : []),
+            ...(trainee.qrId ? [{ qrId: trainee.qrId }] : []),
+          ],
+        },
+        { type: 'OUTING' },
+        { isCompleted: false },
+        { $or: [{ inTime: '' }, { inTime: { $exists: false } }] },
+      ],
+    };
+
+    if (action === 'OUT') {
+      const existingOpen = await OutingVacate.findOne(openClause);
+      if (existingOpen) {
+        return res.status(409).json({
+          error: `Duplicate submission blocked: You already have an active Outing Out record (${existingOpen.id} on ${existingOpen.outDate} ${existingOpen.outTime}). Please submit Outing In first.`,
+          openRecordId: existingOpen.id,
+        });
+      }
+
+      const outDate = String(body.outDate || '').trim();
+      const outTime = String(body.outTime || '').trim();
+      const expectedReturnTime = String(body.expectedReturnTime || '').trim();
+      const reason = String(body.reason || '').trim();
+      const remarks = String(body.remarks || '').trim();
+      const roomNo = trainee.roomNo || String(body.roomNo || '').trim();
+
+      if (!outDate || !outTime) {
+        return res.status(400).json({ error: 'Outing Date and Outing Time are required.' });
+      }
+      if (!expectedReturnTime) {
+        return res.status(400).json({ error: 'Expected Return Time is required.' });
+      }
+      if (!reason) {
+        return res.status(400).json({ error: 'Reason for Outing is required.' });
+      }
+
+      const id = await getNextRecordId(OutingVacate, 'OV');
+      const record = await OutingVacate.create({
+        id,
+        traineeId: trainee.traineeId || '',
+        qrId: trainee.qrId || '',
+        traineeName: trainee.name,
+        hostel: trainee.hostel || '',
+        roomNo,
+        type: 'OUTING',
+        purpose: reason,
+        reason,
+        outDate,
+        outTime,
+        expectedReturnTime,
+        inDate: '',
+        inTime: '',
+        duration: '',
+        isCompleted: false,
+        date: outDate,
+        fromDate: outDate,
+        status: 'APPROVED',
+        remarks,
+        submissionSource: 'QR_SELF_SERVICE',
+        recordedBy: `${trainee.name} (QR Self-Service)`,
+      });
+
+      trainee.hostelStatus = 'OUTING';
+      await trainee.save();
+      await bumpRev();
+
+      return res.status(201).json({
+        ok: true,
+        action: 'OUT',
+        message: `Outing Out submitted successfully (${record.id}). Your hostel status is now OUTING.`,
+        record: {
+          id: record.id,
+          traineeId: record.traineeId,
+          traineeName: record.traineeName,
+          outDate: record.outDate,
+          outTime: record.outTime,
+          expectedReturnTime: record.expectedReturnTime,
+        },
+      });
+    }
+
+    // action === 'IN'
+    const activeOuting = await OutingVacate.findOne(openClause).sort({ createdAt: -1 });
+    if (!activeOuting) {
+      return res.status(400).json({
+        error: 'No active Outing Out record found. Outing In cannot be submitted without an open Outing Out.',
+      });
+    }
+
+    const inDate = String(body.inDate || '').trim();
+    const inTime = String(body.inTime || '').trim();
+    const remarks = String(body.remarks || '').trim();
+
+    if (!inDate || !inTime) {
+      return res.status(400).json({ error: 'Actual Return Date and Actual Return Time are required.' });
+    }
+
+    const startDt = new Date(`${activeOuting.outDate || activeOuting.date}T${activeOuting.outTime || '00:00'}`);
+    const endDt = new Date(`${inDate}T${inTime}`);
+    if (isNaN(endDt.getTime()) || endDt < startDt) {
+      return res.status(400).json({ error: 'Actual Return Date and Time cannot be before Outing Departure Date and Time.' });
+    }
+
+    const duration = calculateDuration(
+      activeOuting.outDate || activeOuting.date,
+      activeOuting.outTime || '00:00',
+      inDate,
+      inTime
+    );
+
+    activeOuting.inDate = inDate;
+    activeOuting.inTime = inTime;
+    activeOuting.duration = duration;
+    activeOuting.isCompleted = true;
+    activeOuting.expectedReturn = inDate;
+    if (remarks) {
+      activeOuting.returnRemarks = remarks;
+      activeOuting.remarks = activeOuting.remarks ? `${activeOuting.remarks}; Return: ${remarks}` : remarks;
+    }
+    activeOuting.closedBy = `${trainee.name} (QR Self-Service)`;
+    await activeOuting.save();
+
+    trainee.hostelStatus = 'ACTIVE';
+    await trainee.save();
+    await bumpRev();
+
+    return res.json({
+      ok: true,
+      action: 'IN',
+      message: `Outing In recorded successfully (${activeOuting.id}). Duration: ${duration}. Status restored to ACTIVE.`,
+      record: {
+        id: activeOuting.id,
+        traineeId: activeOuting.traineeId,
+        traineeName: activeOuting.traineeName,
+        inDate: activeOuting.inDate,
+        inTime: activeOuting.inTime,
+        duration: activeOuting.duration,
+      },
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// 5. Public Complaint Submission
+router.post('/public/qr/complaint', qrSubmitLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const trainee = await verifyQrConfirmToken(body.confirmToken, 'complaint');
+
+    const category = String(body.category || '').trim();
+    const description = String(body.description || '').trim();
+    const date = String(body.date || todayStr()).trim();
+    const attachment = String(body.attachment || '').trim();
+    const attachmentName = String(body.attachmentName || '').trim().slice(0, 180);
+
+    if (!category) {
+      return res.status(400).json({ error: 'Complaint Category is required.' });
+    }
+    if (!description || description.length < 5) {
+      return res.status(400).json({ error: 'Complaint Description is required (at least 5 characters).' });
+    }
+    if (attachment && attachment.length > 2000000) {
+      return res.status(400).json({ error: 'Attachment file is too large (max ~1.5 MB).' });
+    }
+    if (attachment && !attachment.startsWith('data:') && !/^https?:\/\//i.test(attachment)) {
+      return res.status(400).json({ error: 'Invalid attachment format.' });
+    }
+
+    const complaintId = await getNextRecordId(Remark, 'CMP');
+    const record = await Remark.create({
+      id: complaintId,
+      complaintId,
+      traineeId: trainee.traineeId || trainee.qrId,
+      qrId: trainee.qrId || '',
+      traineeName: trainee.name,
+      hostel: trainee.hostel || '',
+      roomNo: trainee.roomNo || '',
+      date,
+      type: 'COMPLAINT',
+      category,
+      text: description,
+      description,
+      attachment,
+      attachmentName,
+      actionTaken: '',
+      resolutionRemarks: '',
+      status: 'OPEN',
+      reportedBy: trainee.name,
+      submissionSource: 'QR_SELF_SERVICE',
+      history: [
+        {
+          status: 'OPEN',
+          remarks: `Submitted via QR Self-Service (${category})`,
+          updatedBy: trainee.name,
+          updatedAt: new Date(),
+        },
+      ],
+    });
+
+    await bumpRev();
+
+    return res.status(201).json({
+      ok: true,
+      complaintId: record.complaintId,
+      message: `Complaint ${record.complaintId} submitted successfully.`,
+      record: {
+        id: record.id,
+        complaintId: record.complaintId,
+        traineeId: record.traineeId,
+        traineeName: record.traineeName,
+        category: record.category,
+        date: record.date,
+        status: record.status,
+      },
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
   }
 });
 

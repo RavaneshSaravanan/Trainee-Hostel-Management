@@ -305,7 +305,6 @@ function Scan() {
                   className="input"
                   value={manualQuery}
                   onChange={(e) => setManualQuery(e.target.value)}
-                  placeholder="e.g. TRN-02031 or scan barcode gun..."
                   disabled={submitting}
                   autoFocus
                 />
@@ -829,7 +828,6 @@ function HostelTracker() {
                   className="input"
                   value={manualQuery}
                   onChange={(e) => setManualQuery(e.target.value)}
-                  placeholder={`Scan or enter ID for ${selectedHostel}...`}
                   disabled={submitting}
                   autoFocus
                 />

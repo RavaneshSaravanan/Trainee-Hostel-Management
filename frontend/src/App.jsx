@@ -15,6 +15,7 @@ import Console from './pages/Console.jsx';
 import TraineeReview from './pages/TraineeReview.jsx';
 import ValidityReport from './pages/ValidityReport.jsx';
 import TraineeCardVerify from './pages/TraineeCardVerify.jsx';
+import PublicQrSelfService from './pages/PublicQrSelfService.jsx';
 import ModernLoader from './components/ModernLoader.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import ResetPassword from './pages/ResetPassword.jsx';
@@ -140,6 +141,9 @@ export default function App() {
     return <ResetPassword token={token} onComplete={() => { window.location.hash = '#/'; }} />;
   }
   if (hash.startsWith('#/register')) return <Register />;
+  if (hash.split('?')[0] === '#/qr/leave') return <PublicQrSelfService mode="leave" />;
+  if (hash.split('?')[0] === '#/qr/outing') return <PublicQrSelfService mode="outing" />;
+  if (hash.split('?')[0] === '#/qr/complaint') return <PublicQrSelfService mode="complaint" />;
 
   // Public ID card QR verification page (phone camera / normal QR reader) — no login.
   if (hash.startsWith('#/verify/')) {

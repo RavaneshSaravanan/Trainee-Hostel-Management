@@ -6,6 +6,7 @@ import { QUALIFICATIONS, SHIFTS } from '../data/constants.js';
 import { Avatar, Badge, Card, Icon, Table, formData } from '../components/ui.jsx';
 import { CustomInput } from '../components/RegistrationForm.jsx';
 import PhotoCapture from '../components/PhotoCapture.jsx';
+import SearchableStateSelect from '../components/SearchableStateSelect.jsx';
 import { missingDetails } from '../utils/details.js';
 import {
   isValidMobile,
@@ -54,14 +55,22 @@ function Overview({ t }) {
         )}
       </span>
     ) : '—'],
-    ['Date of Birth', fmtDate(t.dob)], ['Gender', t.gender], ['Qualification', t.qualification],
+    ['Date of Birth', fmtDate(t.dob)],
+    ['Gender', (() => {
+      const u = String(t.gender || '').trim().toUpperCase();
+      return u === 'MALE' ? 'Male' : u === 'FEMALE' ? 'Female' : (t.gender || '—');
+    })()],
+    ['Qualification', t.qualification],
     ['Aadhar No.', maskAadhaar(t.aadhar)],
     ['Aadhaar Status', t.aadhar ? (
       <span style={{ padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 700, backgroundColor: '#e0e7ff', color: '#4338ca', border: '1px solid #c7d2fe' }}>
         {t.aadhaarVerificationStatus || 'FORMAT_VALIDATED'}
       </span>
     ) : '—'],
-    ['Food', t.food], ['Joining Date', fmtDate(t.joiningDate)], ['Address', t.address1 || '—'],
+    ['Food', (() => {
+      const u = String(t.food || '').trim().toUpperCase();
+      return (u === 'NON-VEG' || u === 'NON VEG' || u === 'NONVEG') ? 'Non-Veg' : u === 'VEG' ? 'Veg' : (t.food || '—');
+    })()], ['Joining Date', fmtDate(t.joiningDate)], ['Address', t.address1 || '—'],
     ['State', t.state || '—'], ['Guardian Name', t.guardianName || '—'], ['Guardian Contact', t.guardianContact || '—'],
     ['Employment Status', t.employmentStatus], ['Hostel Status', t.hostelStatus],
     ['Hostel', t.hostel || '—'], ['Room No.', t.roomNo || '—'], ['QR ID', t.qrId || '—'], ['QR Status', t.qrStatus],
@@ -111,9 +120,17 @@ function Edit({ t }) {
   const [mobile, setMobile] = useState(t.mobile ? String(t.mobile).replace(/\D/g, '') : '');
   const [email, setEmail] = useState(t.email || '');
   const [dob, setDob] = useState(t.dob ? String(t.dob).slice(0, 10) : '');
-  const [gender, setGender] = useState(t.gender || 'Male');
+  const [gender, setGender] = useState(() => {
+    const u = String(t.gender || '').trim().toUpperCase();
+    if (u === 'FEMALE') return 'Female';
+    if (u === 'MALE') return 'Male';
+    return t.gender || 'Male';
+  });
   const [qualification, setQualification] = useState(t.qualification || QUALIFICATIONS[0] || '');
-  const [food, setFood] = useState(t.food || 'VEG');
+  const [food, setFood] = useState(() => {
+    const u = String(t.food || '').trim().toUpperCase();
+    return (u === 'NON-VEG' || u === 'NON VEG' || u === 'NONVEG') ? 'NON-VEG' : 'VEG';
+  });
   const [photo, setPhoto] = useState(t.photo || '');
   const [address1, setAddress1] = useState(t.address1 || '');
   const [state, setState] = useState(t.state || '');
@@ -316,7 +333,6 @@ function Edit({ t }) {
                   setTraineeId(e.target.value);
                   clearFieldError('traineeId');
                 }}
-                placeholder="e.g. TRN-001 (Optional)"
               />
               {errors.traineeId && (
                 <div className="field-error" style={{ color: 'var(--red, #ef4444)', fontSize: 12, marginTop: 4 }}>
@@ -396,7 +412,9 @@ function Edit({ t }) {
               <select className="input" name="gender" value={gender} onChange={(e) => setGender(e.target.value)}>
                 <option value="Male">Male</option>
                 <option value="Female">Female</option>
-                <option value="Other">Other</option>
+                {gender && !['male', 'female'].includes(String(gender).trim().toLowerCase()) && (
+                  <option value={gender}>{gender}</option>
+                )}
               </select>
             </div>
 
@@ -502,8 +520,8 @@ function Edit({ t }) {
             <div>
               <label className="field-label">Food Preference</label>
               <select className="input" name="food" value={food} onChange={(e) => setFood(e.target.value)}>
-                <option value="VEG">VEG</option>
-                <option value="NON-VEG">NON-VEG</option>
+                <option value="VEG">Veg</option>
+                <option value="NON-VEG">Non-Veg</option>
               </select>
             </div>
 
@@ -528,13 +546,12 @@ function Edit({ t }) {
               />
             </div>
             <div className="span-2">
-              <label className="field-label">State</label>
-              <input
-                className="input"
+              <label className="field-label">State / Union Territory</label>
+              <SearchableStateSelect
                 name="state"
                 value={state}
-                onChange={(e) => setState(e.target.value)}
-                placeholder="State of residence"
+                onChange={setState}
+                allowLegacyValue={t.state}
               />
             </div>
           </div>

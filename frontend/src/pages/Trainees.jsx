@@ -10,6 +10,7 @@ import { occupantsOf } from '../utils/summary.js';
 import { isComplete, missingDetails } from '../utils/details.js';
 import { classifyTrainee } from '../utils/validity.js';
 import { matchesTraineeIdOrMobile } from '../utils/traineeSearch.js';
+import SearchableStateSelect from '../components/SearchableStateSelect.jsx';
 import { isValidAadhaar, isValidEmail } from '../utils/validators.js';
 import { api, getToken, BASE_URL } from '../utils/api.js';
 
@@ -127,15 +128,39 @@ function Master({ initialQ, initialDetails }) {
 }
 
 function Pending() {
-  const { db, navigate, rejectTrainee, notify } = useStore();
+  const { db, navigate } = useStore();
   const [approving, setApproving] = useState(null);
-  const pending = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW');
+  const [q, setQ] = useState('');
+  const cleanQ = q.trim();
+  const lc = cleanQ.toLowerCase();
+
+  const allPending = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW');
+  const pending = cleanQ
+    ? allPending.filter(
+        (t) =>
+          matchesTraineeIdOrMobile(t, cleanQ) ||
+          String(t.name || '').trim().toLowerCase().includes(lc)
+      )
+    : allPending;
 
   return (
     <Card noPad>
+      <div className="filter-bar">
+        <input
+          className="input"
+          placeholder="Search by Trainee ID, Name, or Mobile Number…"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        {q && (
+          <button type="button" className="btn btn-ghost" onClick={() => setQ('')}>
+            <Icon name="x" size={14} /> Clear
+          </button>
+        )}
+      </div>
       <Table
         headers={['Photo', 'Trainee ID', 'Name', 'Mobile', 'Joining Date', 'Submitted', 'Status', 'Actions']}
-        empty="No pending trainee requests."
+        empty={cleanQ ? 'No matching pending trainees found.' : 'No pending trainee requests.'}
         rows={pending.map((t) => [
           <Avatar trainee={t} />, t.traineeId, t.name, t.mobile, fmtDate(t.joiningDate),
           fmtDate(t.submissionDate), <Badge status={t.hostelStatus} />,
@@ -146,6 +171,7 @@ function Pending() {
           </div>,
         ])}
       />
+      <div className="table-foot">{pending.length} of {allPending.length} pending trainees</div>
       {approving && <ApproveModal trainee={approving} onClose={() => setApproving(null)} />}
     </Card>
   );
@@ -322,7 +348,7 @@ function Rooms() {
           <RoomOccupantsModal hostel={room.hostel} roomNo={room.no} onClose={() => setRoom(null)} onMove={(t) => setMoving(t)} />
         )}
         {moving && <ChangeRoomModal trainee={moving} onClose={() => { setMoving(null); setRoom(null); }} />}
-        {allocating && <ApproveModal trainee={allocating} onClose={() => setAllocating(null)} />}
+        {allocating && <ApproveModal trainee={allocating} stayInRoomManagement onClose={() => setAllocating(null)} />}
       </Card>
     </>
   );
@@ -350,13 +376,21 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
     mobile: trainee.mobile ? String(trainee.mobile).replace(/\D/g, '') : '',
     email: trainee.email || '',
     dob: trainee.dob ? String(trainee.dob).slice(0, 10) : '',
-    gender: (trainee.gender || 'MALE').toUpperCase(),
+    gender: (() => {
+      const u = String(trainee.gender || '').trim().toUpperCase();
+      if (u === 'FEMALE') return 'Female';
+      if (u === 'MALE') return 'Male';
+      return trainee.gender || 'Male';
+    })(),
     joiningDate: trainee.joiningDate ? String(trainee.joiningDate).slice(0, 10) : new Date().toISOString().slice(0, 10),
     guardianName: trainee.guardianName || '',
     guardianContact: trainee.guardianContact ? String(trainee.guardianContact).replace(/\D/g, '') : '',
     aadhar: existingMaskedAadhaar ? '' : (trainee.aadhar ? String(trainee.aadhar).replace(/\D/g, '') : ''),
     qualification: trainee.qualification || QUALIFICATIONS[0] || '',
-    food: (trainee.food || 'VEG').toUpperCase(),
+    food: (() => {
+      const u = String(trainee.food || '').trim().toUpperCase();
+      return (u === 'NON-VEG' || u === 'NON VEG' || u === 'NONVEG') ? 'NON-VEG' : 'VEG';
+    })(),
     address1: trainee.address1 || '',
     state: trainee.state || '',
     hostel: initialHostel,
@@ -515,9 +549,11 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
         <div>
           <label className="field-label">Gender *</label>
           <select className="input" value={f.gender} onChange={set('gender')} required>
-            <option value="MALE">Male</option>
-            <option value="FEMALE">Female</option>
-            <option value="OTHER">Other</option>
+            <option value="Male">Male</option>
+            <option value="Female">Female</option>
+            {f.gender && !['male', 'female'].includes(String(f.gender).trim().toLowerCase()) && (
+              <option value={f.gender}>{f.gender}</option>
+            )}
           </select>
         </div>
         <div>
@@ -560,13 +596,21 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
         <div>
           <label className="field-label">Food Preference *</label>
           <select className="input" value={f.food} onChange={set('food')} required>
-            <option value="VEG">VEG</option>
-            <option value="NON-VEG">NON-VEG</option>
+            <option value="VEG">Veg</option>
+            <option value="NON-VEG">Non-Veg</option>
           </select>
         </div>
         <div>
-          <label className="field-label">State *</label>
-          <input className="input" value={f.state} onChange={set('state')} placeholder="e.g. Tamil Nadu" required />
+          <label className="field-label">State / Union Territory *</label>
+          <SearchableStateSelect
+            value={f.state}
+            onChange={(val) => {
+              setError('');
+              setF((prev) => ({ ...prev, state: val }));
+            }}
+            allowLegacyValue={trainee.state}
+            required
+          />
         </div>
       </div>
 
@@ -625,6 +669,7 @@ function IncompleteDetails() {
   const [data, setData] = useState({ trainees: [], summary: {} });
   const [loading, setLoading] = useState(true);
   const [completingTrainee, setCompletingTrainee] = useState(null);
+  const [q, setQ] = useState('');
 
   const fetchIncomplete = async () => {
     setLoading(true);
@@ -670,6 +715,15 @@ function IncompleteDetails() {
   };
 
   const { summary = {}, trainees = [] } = data;
+  const cleanQ = q.trim();
+  const lc = cleanQ.toLowerCase();
+  const filteredTrainees = cleanQ
+    ? trainees.filter(
+        (t) =>
+          matchesTraineeIdOrMobile(t, cleanQ) ||
+          String(t.name || '').trim().toLowerCase().includes(lc)
+      )
+    : trainees;
 
   return (
     <>
@@ -697,14 +751,33 @@ function IncompleteDetails() {
       </div>
 
       <Card
-        title={`Incomplete Trainee Records (${trainees.length})`}
+        title={`Incomplete Trainee Records (${filteredTrainees.length}${cleanQ ? ` of ${trainees.length}` : ''})`}
         sub="Trainees imported with partial records or awaiting warden room allocation. Finalizing will generate official ID cards and send welcome notifications."
         noPad
       >
+        <div className="filter-bar">
+          <input
+            className="input"
+            placeholder="Search by Trainee ID, Name, or Mobile Number…"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+          {q && (
+            <button type="button" className="btn btn-ghost" onClick={() => setQ('')}>
+              <Icon name="x" size={14} /> Clear
+            </button>
+          )}
+        </div>
         <Table
           headers={['Trainee ID', 'Name', 'Hostel', 'Missing Fields', 'Room Status', 'Action']}
-          empty={loading ? 'Loading incomplete trainees…' : '✓ No incomplete trainee records pending for your assigned hostels.'}
-          rows={trainees.map((t) => [
+          empty={
+            loading
+              ? 'Loading incomplete trainees…'
+              : cleanQ
+              ? 'No matching incomplete trainees found.'
+              : '✓ No incomplete trainee records pending for your assigned hostels.'
+          }
+          rows={filteredTrainees.map((t) => [
             <strong>{t.traineeId || t.qrId || '—'}</strong>,
             <div>
               <div style={{ fontWeight: 700 }}>{t.name}</div>

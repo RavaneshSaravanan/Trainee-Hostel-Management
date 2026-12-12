@@ -3,6 +3,7 @@ import { QUALIFICATIONS } from '../data/constants.js';
 import { Icon } from './ui.jsx';
 import { todayStr } from '../utils/dates.js';
 import PhotoCapture from './PhotoCapture.jsx';
+import SearchableStateSelect, { isValidIndianStateOrUt } from './SearchableStateSelect.jsx';
 import { api } from '../utils/api.js';
 import {
   isValidEmail,
@@ -215,6 +216,11 @@ export default function RegistrationForm({
         if (!value.trim()) return ERROR_MESSAGES.REQUIRED;
         return '';
 
+      case 'state':
+        if (!value.trim()) return 'Please select a State or Union Territory.';
+        if (!isValidIndianStateOrUt(value.trim())) return 'Please select a valid Indian State or Union Territory.';
+        return '';
+
       case 'aadhar':
         if (value.trim()) {
           if (!isValidAadhaar(value.trim())) return ERROR_MESSAGES.AADHAAR_INVALID;
@@ -364,6 +370,7 @@ export default function RegistrationForm({
     isValidGuardianContact(values.guardianContact.trim()) &&
     values.dob.trim().length > 0 && isValidDob(values.dob.trim()) &&
     values.gender.trim().length > 0 &&
+    isValidIndianStateOrUt(values.state) &&
     values.joiningDate.trim().length > 0 &&
     (!values.aadhar.trim() || isValidAadhaar(values.aadhar.trim())) &&
     !errors.traineeId &&
@@ -374,6 +381,7 @@ export default function RegistrationForm({
     !errors.guardianContact &&
     !errors.dob &&
     !errors.gender &&
+    !errors.state &&
     !errors.joiningDate &&
     !errors.aadhar &&
     !traineeIdChecking &&
@@ -395,6 +403,7 @@ export default function RegistrationForm({
       'guardianContact',
       'dob',
       'gender',
+      'state',
       'joiningDate',
     ];
     const allTouched = {};
@@ -518,7 +527,6 @@ export default function RegistrationForm({
               value={values.traineeId}
               onChange={(e) => handleChange('traineeId', e.target.value)}
               onBlur={() => handleBlur('traineeId')}
-              placeholder="e.g. TRN-02031 (leave empty to auto-generate)"
             />
             {errors.traineeId && <div className="field-error-msg">{errors.traineeId}</div>}
             {!errors.traineeId && traineeIdSuccess && values.traineeId.trim() && (
@@ -690,7 +698,6 @@ export default function RegistrationForm({
             >
               <option value="Male">Male</option>
               <option value="Female">Female</option>
-              <option value="Other">Other</option>
             </select>
             {touched.gender && errors.gender && <div className="field-error-msg">{errors.gender}</div>}
           </F>
@@ -734,8 +741,8 @@ export default function RegistrationForm({
               value={values.food}
               onChange={(e) => handleChange('food', e.target.value)}
             >
-              <option value="VEG">VEG</option>
-              <option value="NON-VEG">NON-VEG</option>
+              <option value="VEG">Veg</option>
+              <option value="NON-VEG">Non-Veg</option>
             </select>
           </F>
 
@@ -759,14 +766,16 @@ export default function RegistrationForm({
               placeholder="Street name, landmark, locality"
             />
           </F>
-          <F label="State" span>
-            <input
-              className="input"
+          <F label="State / Union Territory *" span>
+            <SearchableStateSelect
               name="state"
+              className={getFieldClass('state')}
               value={values.state}
-              onChange={(e) => handleChange('state', e.target.value)}
-              placeholder="State / Region"
+              onChange={(val) => handleChange('state', val)}
+              onBlur={() => handleBlur('state')}
+              required
             />
+            {touched.state && errors.state && <div className="field-error-msg">{errors.state}</div>}
           </F>
         </div>
       </div>

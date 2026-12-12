@@ -146,6 +146,7 @@ export async function allocateTraineeToRoom({
   roomNo,
   actorName = 'System',
   skipEmails = false,
+  requireUnallocated = false,
 }) {
   const cleanTraineeId = String(traineeId || '').trim().toUpperCase();
   const cleanRoomNo = String(roomNo || '').trim();
@@ -176,6 +177,15 @@ export async function allocateTraineeToRoom({
   if (trainee.approvalStatus === 'REJECTED' || trainee.hostelStatus === 'REJECTED') {
     const err = new Error('Cannot allocate room: Trainee registration is rejected.');
     err.status = 400;
+    throw err;
+  }
+
+  if (requireUnallocated && trainee.roomNo) {
+    const err = new Error(
+      `Trainee "${trainee.name}" already has an assigned room (${trainee.hostel || 'Hostel'} · Room ${trainee.roomNo}).`
+    );
+    err.status = 409;
+    err.code = 'ALREADY_ALLOCATED';
     throw err;
   }
 

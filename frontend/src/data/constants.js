@@ -25,6 +25,64 @@ export const ATT_LABELS = {
 
 export const QUALIFICATIONS = ['ITI', 'Diploma', 'B.Tech', 'B.Sc', 'B.Com', 'Polytechnic'];
 
+export const INDIAN_STATES = [
+  'Andhra Pradesh',
+  'Arunachal Pradesh',
+  'Assam',
+  'Bihar',
+  'Chhattisgarh',
+  'Goa',
+  'Gujarat',
+  'Haryana',
+  'Himachal Pradesh',
+  'Jharkhand',
+  'Karnataka',
+  'Kerala',
+  'Madhya Pradesh',
+  'Maharashtra',
+  'Manipur',
+  'Meghalaya',
+  'Mizoram',
+  'Nagaland',
+  'Odisha',
+  'Punjab',
+  'Rajasthan',
+  'Sikkim',
+  'Tamil Nadu',
+  'Telangana',
+  'Tripura',
+  'Uttar Pradesh',
+  'Uttarakhand',
+  'West Bengal',
+];
+
+export const INDIAN_UNION_TERRITORIES = [
+  'Andaman and Nicobar Islands',
+  'Chandigarh',
+  'Dadra and Nagar Haveli and Daman and Diu',
+  'Delhi',
+  'Jammu and Kashmir',
+  'Ladakh',
+  'Lakshadweep',
+  'Puducherry',
+];
+
+export const INDIAN_STATES_AND_UTS = [...INDIAN_STATES, ...INDIAN_UNION_TERRITORIES];
+
+export const COMPLAINT_CATEGORIES = [
+  'Electrical',
+  'Plumbing & Water',
+  'Housekeeping & Cleanliness',
+  'Mess / Food Quality',
+  'Room & Furniture',
+  'Wi-Fi / Network',
+  'Security / Discipline',
+  'Medical / Emergency',
+  'Other',
+];
+
+export const COMPLAINT_STATUSES = ['OPEN', 'IN PROGRESS', 'RESOLVED', 'CLOSED'];
+
 export const HOSTEL_STATUSES = [
   'PENDING REVIEW',
   'ACTIVE',
@@ -50,7 +108,9 @@ export const STATUS_COLOR = {
   RESIGNED: 'red',
   INACTIVE: 'gray',
   OPEN: 'amber',
+  'IN PROGRESS': 'blue',
   RESOLVED: 'green',
+  CLOSED: 'gray',
   APPROVED: 'green',
   REJECTED: 'red',
   SUBMITTED: 'gray',

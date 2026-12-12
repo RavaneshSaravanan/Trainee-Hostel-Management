@@ -48,7 +48,7 @@ export default function Register() {
       <div className="card public-card">
         <div className="login-brand" style={{ padding: '18px 20px 0' }}>
           <div className="brand-mark">
-            {cfg.logo ? <img src={cfg.logo} alt="" className="brand-logo" /> : <Icon name="home" size={26} />}
+            <img src={cfg.logo || '/favicon.png'} alt="App Logo" className="brand-logo" />
           </div>
           <div>
             <div className="brand-title">{cfg.appName}</div>

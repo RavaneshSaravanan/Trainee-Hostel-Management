@@ -40,13 +40,7 @@ export default function TraineeCardVerify({ traineeId }) {
       <div className="card" style={{ maxWidth: 460, width: '100%', padding: 0, overflow: 'hidden', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04)' }}>
         {/* Header */}
         <div style={{ background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)', color: '#fff', padding: '18px 20px', display: 'flex', alignItems: 'center', gap: 14 }}>
-          {data?.logo ? (
-            <img src={resolveMediaUrl(data.logo)} alt="" style={{ height: 42, maxWidth: 90, objectFit: 'contain', background: '#fff', borderRadius: 6, padding: 3 }} />
-          ) : (
-            <div style={{ width: 40, height: 40, borderRadius: 8, background: 'rgba(255,255,255,0.15)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <Icon name="home" size={22} />
-            </div>
-          )}
+          <img src={data?.logo ? resolveMediaUrl(data.logo) : '/favicon.png'} alt="App Logo" style={{ height: 42, width: 42, maxWidth: 90, objectFit: 'contain', background: '#fff', borderRadius: 8, padding: 3 }} />
           <div>
             <div style={{ fontSize: 16, fontWeight: 700, letterSpacing: 0.5 }}>{data?.appName || 'TRAINEE HOSTEL'}</div>
             <div style={{ fontSize: 11, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: 0.8 }}>Official Trainee Verification</div>
