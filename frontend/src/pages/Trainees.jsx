@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { QRCodeCanvas } from 'qrcode.react';
 import { useStore } from '../store.jsx';
 import { HOSTEL_STATUSES, QUALIFICATIONS } from '../data/constants.js';
-import { Avatar, Badge, Card, Icon, Modal, Table } from '../components/ui.jsx';
+import { Avatar, Badge, Card, Icon, Modal, Table, UnauthorizedAccess } from '../components/ui.jsx';
 import { ApproveModal, ChangeRoomModal, RoomOccupantsModal } from '../components/RoomModals.jsx';
 import VerticalIdCard from '../components/VerticalIdCard.jsx';
 import { fmtDate } from '../utils/dates.js';
@@ -128,11 +128,12 @@ function Master({ initialQ, initialDetails }) {
 }
 
 function Pending() {
-  const { db, navigate } = useStore();
+  const { db, navigate, canTraineeSub } = useStore();
   const [approving, setApproving] = useState(null);
   const [q, setQ] = useState('');
   const cleanQ = q.trim();
   const lc = cleanQ.toLowerCase();
+  const canOpenProfile = canTraineeSub('all');
 
   const allPending = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW');
   const pending = cleanQ
@@ -166,8 +167,12 @@ function Pending() {
           fmtDate(t.submissionDate), <Badge status={t.hostelStatus} />,
           <div className="row-actions">
             <button className="btn btn-primary btn-xs" onClick={() => navigate('review', { id: t.traineeId })}><Icon name="check" size={14} /> Review</button>
-            <button className="btn btn-ghost btn-xs" onClick={() => navigate('trainee-profile', { id: t.traineeId })}><Icon name="eye" size={14} /> View</button>
-            <button className="btn btn-ghost btn-xs" onClick={() => navigate('trainee-profile', { id: t.traineeId, sub: 'edit' })}><Icon name="edit" size={14} /> Edit</button>
+            {canOpenProfile && (
+              <>
+                <button className="btn btn-ghost btn-xs" onClick={() => navigate('trainee-profile', { id: t.traineeId })}><Icon name="eye" size={14} /> View</button>
+                <button className="btn btn-ghost btn-xs" onClick={() => navigate('trainee-profile', { id: t.traineeId, sub: 'edit' })}><Icon name="edit" size={14} /> Edit</button>
+              </>
+            )}
           </div>,
         ])}
       />
@@ -368,7 +373,7 @@ function isIncompleteTraineeRecord(t) {
 }
 
 function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
-  const { db, notify, navigate } = useStore();
+  const { db, notify, navigate, canTraineeSub } = useStore();
   const initialHostel = trainee.hostel || (hostels[0]?.name || '');
   const existingMaskedAadhaar = trainee.aadharMasked || (trainee.aadhar && (String(trainee.aadhar).includes('X') || String(trainee.aadhar).includes('•')) ? trainee.aadhar : '');
   const [f, setF] = useState({
@@ -489,7 +494,7 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
         await onCompleted(res);
       }
       onClose();
-      if (res.isFullyComplete && res.trainee) {
+      if (res.isFullyComplete && res.trainee && canTraineeSub('all')) {
         const nextId = res.trainee.traineeId || res.trainee.qrId || targetId;
         navigate('trainee-profile', { id: nextId });
       }
@@ -824,17 +829,41 @@ function IncompleteDetails() {
 }
 
 export default function Trainees() {
-  const { db, route, navigate, notify } = useStore();
+  const { db, route, navigate, notify, can, canTraineesParent, canTraineeSub, allowedTraineeTabs } = useStore();
   const [exporting, setExporting] = useState(false);
-  const tab = route.params.tab || 'all';
-  const pendingCount = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length;
-  const incompleteCount = db.trainees.filter(isIncompleteTraineeRecord).length;
-  const tabs = [
+
+  if (!canTraineesParent || allowedTraineeTabs.length === 0) {
+    return (
+      <UnauthorizedAccess
+        title="Trainees Access Denied"
+        message="Your role does not have permission to access any Trainees pages."
+      />
+    );
+  }
+
+  const requestedTab = route.params.tab;
+  const allTabs = [
     ['all', 'All Trainees'],
     ['incomplete', 'Incomplete Details'],
     ['pending', 'Pending Review'],
     ['rooms', 'Room Management'],
   ];
+  const validTabIds = allTabs.map(([id]) => id);
+
+  if (requestedTab && (!validTabIds.includes(requestedTab) || !canTraineeSub(requestedTab))) {
+    const requestedLabel = (allTabs.find(([id]) => id === requestedTab) || [])[1] || requestedTab;
+    return (
+      <UnauthorizedAccess
+        title={`${requestedLabel} Access Denied`}
+        message={`Your current role does not have permission to access ${requestedLabel}.`}
+      />
+    );
+  }
+
+  const tab = requestedTab || allowedTraineeTabs[0];
+  const pendingCount = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length;
+  const incompleteCount = db.trainees.filter(isIncompleteTraineeRecord).length;
+  const tabs = allTabs.filter(([id]) => canTraineeSub(id));
 
   const handleDownloadAllTrainees = async () => {
     try {
@@ -868,16 +897,20 @@ export default function Trainees() {
     <>
       <div className="page-head">
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <button
-            className="btn btn-ghost"
-            onClick={handleDownloadAllTrainees}
-            disabled={exporting}
-            title="Download all genuine trainee records from MongoDB as CSV/Excel"
-          >
-            <Icon name="download" size={15} /> {exporting ? 'Exporting…' : 'Download All Trainees'}
-          </button>
+          {canTraineeSub('all') && (
+            <button
+              className="btn btn-ghost"
+              onClick={handleDownloadAllTrainees}
+              disabled={exporting}
+              title="Download all genuine trainee records from MongoDB as CSV/Excel"
+            >
+              <Icon name="download" size={15} /> {exporting ? 'Exporting…' : 'Download All Trainees'}
+            </button>
+          )}
         </div>
-        <button className="btn btn-primary" onClick={() => navigate('trainee-new')}><Icon name="plus" size={16} /> New Trainee</button>
+        {can('trainee-new') && (
+          <button className="btn btn-primary" onClick={() => navigate('trainee-new')}><Icon name="plus" size={16} /> New Trainee</button>
+        )}
       </div>
       <div className="tabbar">
         {tabs.map(([id, label]) => (

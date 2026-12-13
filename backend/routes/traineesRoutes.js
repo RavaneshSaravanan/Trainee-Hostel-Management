@@ -10,9 +10,9 @@ import { Remark } from '../models/Remark.js';
 import { RoomHistory } from '../models/RoomHistory.js';
 import { ApprovalLog } from '../models/ApprovalLog.js';
 import { EmailLog } from '../models/EmailLog.js';
-import { auth } from '../middleware/auth.js';
+import { auth, loadUserRole, requireTraineePermission } from '../middleware/auth.js';
 import { bumpRev } from '../models/Meta.js';
-import { SUPER_ROLE, DEFAULT_ROLES } from '../defaults.js';
+import { SUPER_ROLE, hasTraineeSubPermission } from '../defaults.js';
 import {
   isValidMobile,
   isValidEmail,
@@ -48,25 +48,21 @@ function sanitizeTraineeOutput(t) {
   return doc;
 }
 
-// Helper: check if a user role can edit trainees
+// Helper: check if a user role can edit trainees (requires Trainees parent + All Trainees or Incomplete Details child)
 async function canEditTrainees(user) {
   if (!user) return false;
   if (user.roleId === SUPER_ROLE) return true;
-  if (user.roleId === 'warden') return true;
 
   try {
-    let role = await Role.findOne({ id: user.roleId }).lean();
-    if (!role) {
-      role = DEFAULT_ROLES.find((r) => r.id === user.roleId);
-    }
-    return Boolean(role && Array.isArray(role.pages) && role.pages.includes('trainees'));
+    const role = await loadUserRole(user);
+    return hasTraineeSubPermission(role, 'all') || hasTraineeSubPermission(role, 'incomplete');
   } catch {
     return false;
   }
 }
 
 // ---------------- GET /api/trainees/:id ----------------
-router.get('/trainees/:id', auth, async (req, res) => {
+router.get('/trainees/:id', auth, requireTraineePermission('all', 'incomplete', 'pending', 'rooms'), async (req, res) => {
   try {
     const cleanId = String(req.params.id || '').trim();
     if (!cleanId) {
@@ -89,7 +85,7 @@ router.get('/trainees/:id', auth, async (req, res) => {
 });
 
 // ---------------- PUT /api/trainees/:id ----------------
-router.put('/trainees/:id', auth, async (req, res) => {
+router.put('/trainees/:id', auth, requireTraineePermission('all', 'incomplete'), async (req, res) => {
   try {
     const cleanId = String(req.params.id || '').trim();
     if (!cleanId) {

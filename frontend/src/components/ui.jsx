@@ -150,5 +150,22 @@ export function TraineeIdInput({ trainees, defaultValue = '', name = 'traineeId'
 
 export const formData = (e) => Object.fromEntries(new FormData(e.target));
 
+export function UnauthorizedAccess({
+  title = 'Access Restricted',
+  message = 'You do not have permission to view this page. Contact the Super Administrator if you need access.',
+}) {
+  return (
+    <Card title={title}>
+      <div style={{ padding: '28px 18px', textAlign: 'center', color: '#dc2626' }}>
+        <div style={{ fontSize: 34, marginBottom: 10 }}>🔒</div>
+        <div style={{ fontSize: 16, fontWeight: 700, color: '#991b1b' }}>Unauthorized Access (403)</div>
+        <p style={{ fontSize: 13.5, color: 'var(--gray-600, #475569)', marginTop: 8, maxWidth: 460, marginInline: 'auto' }}>
+          {message}
+        </p>
+      </div>
+    </Card>
+  );
+}
+
 export { default as ModernLoader } from './ModernLoader.jsx';
 

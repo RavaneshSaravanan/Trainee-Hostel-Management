@@ -12,6 +12,7 @@ import { User } from '../models/User.js';
 import { Leave } from '../models/Leave.js';
 import { OutingVacate } from '../models/OutingVacate.js';
 import { Remark } from '../models/Remark.js';
+import { Attendance } from '../models/Attendance.js';
 import { bumpRev } from '../models/Meta.js';
 import { DEFAULT_CONFIG, withDefaults } from '../defaults.js';
 import { nextId, todayStr } from '../utils/dates.js';
@@ -857,10 +858,19 @@ router.post('/public/register', registerLimiter, async (req, res) => {
 });
 
 // ================================================================================
-// PUBLIC QR SELF-SERVICE WORKFLOWS (Leave IN/OUT, Outing IN/OUT, Complaint)
+// PUBLIC QR SELF-SERVICE WORKFLOWS (Leave IN/OUT, Outing IN/OUT, Complaint, Attendance)
 // Trainee ID lookup + Name confirmation (NO OTP / NO Password) with signed tokens
 // ================================================================================
-const VALID_QR_FORM_TYPES = ['leave', 'outing', 'complaint'];
+const VALID_QR_FORM_TYPES = ['leave', 'outing', 'complaint', 'attendance'];
+const INELIGIBLE_ATTENDANCE_STATUSES = [
+  'PENDING REVIEW',
+  'PENDING_APPROVAL',
+  'REJECTED',
+  'RESIGNED',
+  'PERMANENT VACATE',
+  'INACTIVE',
+];
+const VALID_ATTENDANCE_SHIFTS = ['A', 'B', 'C', 'G', '12HRS', 'WO', 'L'];
 
 function buildQrIdFilter(trainee) {
   const clauses = [];
@@ -904,6 +914,17 @@ async function verifyQrConfirmToken(confirmToken, expectedFormType) {
     throw err;
   }
 
+  if (
+    expectedFormType === 'attendance' &&
+    (INELIGIBLE_ATTENDANCE_STATUSES.includes(trainee.hostelStatus) || trainee.employmentStatus === 'RESIGNED')
+  ) {
+    const err = new Error(
+      `Attendance Denied: ${trainee.name} is currently marked as ${trainee.hostelStatus || trainee.employmentStatus} and cannot mark attendance.`
+    );
+    err.status = 403;
+    throw err;
+  }
+
   return trainee;
 }
 
@@ -927,6 +948,15 @@ router.post('/public/qr/lookup', qrLookupLimiter, async (req, res) => {
 
     if (!trainee || trainee.hostelStatus === 'REJECTED' || trainee.approvalStatus === 'REJECTED') {
       return res.status(404).json({ error: 'Invalid Trainee ID. Please check and try again.' });
+    }
+
+    if (
+      formType === 'attendance' &&
+      (INELIGIBLE_ATTENDANCE_STATUSES.includes(trainee.hostelStatus) || trainee.employmentStatus === 'RESIGNED')
+    ) {
+      return res.status(403).json({
+        error: `Attendance Denied: ${trainee.name} (${trainee.traineeId}) is currently marked as ${trainee.hostelStatus || trainee.employmentStatus}.`,
+      });
     }
 
     const lookupToken = jwt.sign(
@@ -979,6 +1009,15 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
       return res.status(404).json({ error: 'Invalid Trainee ID. Please check and try again.' });
     }
 
+    if (
+      formType === 'attendance' &&
+      (INELIGIBLE_ATTENDANCE_STATUSES.includes(trainee.hostelStatus) || trainee.employmentStatus === 'RESIGNED')
+    ) {
+      return res.status(403).json({
+        error: `Attendance Denied: ${trainee.name} is currently marked as ${trainee.hostelStatus || trainee.employmentStatus}.`,
+      });
+    }
+
     const confirmToken = jwt.sign(
       {
         purpose: 'qr-self-service-confirmed',
@@ -993,6 +1032,10 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
 
     let activeLeave = null;
     let activeOuting = null;
+    let todayAttendance = null;
+    const serverDate = todayStr();
+    const serverTimestamp = new Date().toISOString();
+
     if (formType === 'leave') {
       const open = await Leave.findOne({
         $and: [
@@ -1033,6 +1076,20 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
           reason: open.reason || open.purpose || '',
         };
       }
+    } else if (formType === 'attendance') {
+      const existingToday = await Attendance.findOne({
+        $and: [buildQrIdFilter(trainee), { date: serverDate }],
+      })
+        .sort({ scannedAt: -1, createdAt: -1 })
+        .lean();
+      if (existingToday) {
+        todayAttendance = {
+          date: existingToday.date,
+          shift: existingToday.shift,
+          status: existingToday.attendanceStatus || getAttendanceStatusFromShift(existingToday.shift),
+          scannedAt: existingToday.scannedAt,
+        };
+      }
     }
 
     return res.json({
@@ -1043,9 +1100,13 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
         traineeName: trainee.name,
         roomNo: trainee.roomNo || '',
         hostel: trainee.hostel || '',
+        hostelStatus: trainee.hostelStatus || '',
       },
       activeLeave,
       activeOuting,
+      todayAttendance,
+      serverDate,
+      serverTimestamp,
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -1456,6 +1517,153 @@ router.post('/public/qr/complaint', qrSubmitLimiter, async (req, res) => {
     });
   } catch (err) {
     return res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+const SHIFT_INPUT_MAP = {
+  A: 'A',
+  B: 'B',
+  C: 'C',
+  G: 'G',
+  WO: 'WO',
+  'WEEK OFF': 'WO',
+  WEEK_OFF: 'WO',
+  WEEKOFF: 'WO',
+  L: 'L',
+  LEAVE: 'L',
+  '12HRS': '12HRS',
+  '12 HOURS': '12HRS',
+  '12 HRS': '12HRS',
+  '12H': '12HRS',
+};
+
+function normalizeAttendanceShift(raw) {
+  const key = String(raw || '').trim().toUpperCase();
+  return SHIFT_INPUT_MAP[key] || '';
+}
+
+function getAttendanceStatusFromShift(shiftCode) {
+  if (shiftCode === 'WO') return 'Week Off';
+  if (shiftCode === 'L') return 'Leave';
+  if (['A', 'B', 'C', 'G', '12HRS'].includes(shiftCode)) return 'Present';
+  return 'Present';
+}
+
+function formatShiftLabelForUser(shiftCode) {
+  if (shiftCode === 'WO') return 'Week Off';
+  if (shiftCode === 'L') return 'Leave';
+  if (shiftCode === '12HRS') return '12 Hours';
+  return `${shiftCode} Shift`;
+}
+
+// 6. Public Attendance Submission (Authenticated via verified QR confirmToken; server-side timestamp & DB lookup)
+router.post('/public/qr/attendance', qrSubmitLimiter, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const trainee = await verifyQrConfirmToken(body.confirmToken, 'attendance');
+
+    const canonicalShift = normalizeAttendanceShift(body.shift);
+    if (!canonicalShift || !VALID_ATTENDANCE_SHIFTS.includes(canonicalShift)) {
+      return res.status(400).json({
+        error: 'Please select a valid shift (A, B, C, Week Off, Leave, G, or 12 Hours).',
+      });
+    }
+
+    const attendanceDate = todayStr();
+    const serverNow = new Date();
+    const attendanceStatus = getAttendanceStatusFromShift(canonicalShift);
+
+    const traineeFilter = [];
+    if (trainee.qrId) traineeFilter.push({ qrId: trainee.qrId });
+    if (trainee.traineeId) traineeFilter.push({ traineeId: trainee.traineeId });
+    const identityQuery = traineeFilter.length > 0 ? { $or: traineeFilter } : { traineeId: trainee.traineeId };
+
+    // Prevent duplicate attendance for the same trainee, date, and shift
+    const existingSameShift = await Attendance.findOne({
+      ...identityQuery,
+      date: attendanceDate,
+      shift: canonicalShift,
+    }).lean();
+
+    if (existingSameShift) {
+      return res.status(409).json({
+        duplicate: true,
+        error: `Attendance already marked: ${trainee.name} is already recorded for ${formatShiftLabelForUser(canonicalShift)} on ${attendanceDate}.`,
+        existingRecord: {
+          date: existingSameShift.date,
+          shift: existingSameShift.shift,
+          status: existingSameShift.attendanceStatus || getAttendanceStatusFromShift(existingSameShift.shift),
+          scannedAt: existingSameShift.scannedAt,
+        },
+      });
+    }
+
+    // Prevent duplicate shift conflict on the same date (consistent with attendanceRoutes rules)
+    const existingOtherShift = await Attendance.findOne({
+      ...identityQuery,
+      date: attendanceDate,
+    }).lean();
+
+    const isAllowed12HrsOverlap =
+      canonicalShift === '12HRS' && ['A', 'B', 'C', 'G'].includes(existingOtherShift?.shift);
+
+    if (existingOtherShift && !isAllowed12HrsOverlap) {
+      return res.status(409).json({
+        duplicate: true,
+        error: `Duplicate attendance blocked: ${trainee.name} already has ${formatShiftLabelForUser(existingOtherShift.shift)} recorded for ${attendanceDate}.`,
+        existingRecord: {
+          date: existingOtherShift.date,
+          shift: existingOtherShift.shift,
+          status: existingOtherShift.attendanceStatus || getAttendanceStatusFromShift(existingOtherShift.shift),
+          scannedAt: existingOtherShift.scannedAt,
+        },
+      });
+    }
+
+    // Never trust traineeName, hostel, roomNo, date or time from client — always use MongoDB trainee + server timestamp
+    const newRecord = await Attendance.create({
+      traineeId: trainee.traineeId || '',
+      qrId: trainee.qrId || '',
+      traineeName: trainee.name || '',
+      hostel: trainee.hostel || '',
+      hostelId: trainee.hostelId || '',
+      roomNo: trainee.roomNo || '',
+      date: attendanceDate,
+      shift: canonicalShift,
+      status: canonicalShift,
+      attendanceStatus,
+      method: 'QR_SCAN',
+      scannedAt: serverNow,
+      markedBy: `${trainee.name} (QR Self-Service)`,
+    });
+
+    await bumpRev();
+
+    return res.status(201).json({
+      ok: true,
+      message: `Attendance submitted successfully for ${trainee.name} (${formatShiftLabelForUser(canonicalShift)} · ${attendanceStatus}).`,
+      record: {
+        id: String(newRecord._id),
+        traineeId: newRecord.traineeId,
+        qrId: newRecord.qrId,
+        traineeName: trainee.name,
+        hostel: newRecord.hostel,
+        roomNo: newRecord.roomNo,
+        shift: newRecord.shift,
+        shiftLabel: formatShiftLabelForUser(newRecord.shift),
+        attendanceStatus,
+        date: newRecord.date,
+        scannedAt: newRecord.scannedAt,
+      },
+    });
+  } catch (err) {
+    if (err?.code === 11000) {
+      return res.status(409).json({
+        duplicate: true,
+        error: 'Duplicate attendance prevented: Attendance has already been recorded for this shift and date.',
+      });
+    }
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to record attendance.' });
   }
 });
 

@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
 import { useStore } from '../store.jsx';
 import { api } from '../utils/api.js';
-import { Avatar, Badge, Card, Icon, Modal } from '../components/ui.jsx';
+import { Avatar, Badge, Card, Icon, Modal, UnauthorizedAccess } from '../components/ui.jsx';
 import { fmtDate } from '../utils/dates.js';
 import VerticalIdCard from '../components/VerticalIdCard.jsx';
 
 export default function TraineeReview({ traineeId: propTraineeId }) {
-  const { route, navigate, session, notify, db } = useStore();
+  const { route, navigate, session, notify, db, canTraineeSub } = useStore();
   const traineeId = (propTraineeId || route.params.id || '').toUpperCase().trim();
+  const canPending = canTraineeSub('pending');
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -22,6 +23,10 @@ export default function TraineeReview({ traineeId: propTraineeId }) {
   const [selectedRoom, setSelectedRoom] = useState('');
 
   const loadData = async () => {
+    if (!canPending) {
+      setLoading(false);
+      return;
+    }
     if (!traineeId) {
       setError('No Trainee ID provided.');
       setLoading(false);
@@ -40,8 +45,21 @@ export default function TraineeReview({ traineeId: propTraineeId }) {
   };
 
   useEffect(() => {
-    loadData();
-  }, [traineeId]);
+    if (canPending) {
+      loadData();
+    } else {
+      setLoading(false);
+    }
+  }, [traineeId, canPending]);
+
+  if (!canPending) {
+    return (
+      <UnauthorizedAccess
+        title="Pending Review Access Denied"
+        message="Your role does not have permission to access Pending Review."
+      />
+    );
+  }
 
   const handleDecision = async (decision, reason = '') => {
     setSubmitting(true);

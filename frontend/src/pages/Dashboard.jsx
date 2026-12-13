@@ -16,12 +16,14 @@ import {
   MonthlyJoiningChart,
   LeaveVsOutingChart,
   OccupancyRadialGauge,
+  BoysVsGirlsDonutChart,
+  VegVsNonVegDonutChart,
 } from '../components/DashboardCharts.jsx';
 
 const EMPTY = { hostel: '', from: '', to: '' };
 
 export default function Dashboard() {
-  const { db, navigate, config, session, notify } = useStore();
+  const { db, navigate, config, session, notify, canTraineeSub } = useStore();
   const W = (k) => config.widgets[k] !== false;
   const [f, setF] = useState(EMPTY);
   const [downloadingPptx, setDownloadingPptx] = useState(false);
@@ -114,24 +116,28 @@ export default function Dashboard() {
 
   // Food Preference & Gender statistics (dynamic from filtered trainee records, safely handling legacy values)
   const eligibleDemographics = ts.filter(
-    (t) => !['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus)
+    (t) =>
+      !['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus) &&
+      t.approvalStatus !== 'REJECTED'
   );
   const vegCount = eligibleDemographics.filter((t) => {
-    const fVal = String(t.food || '').trim().toUpperCase();
-    return fVal === 'VEG';
+    const fVal = String(t.food || '').trim().toUpperCase().replace(/[\s_]+/g, '-');
+    return fVal === 'VEG' || fVal === 'VEGETARIAN';
   }).length;
   const nonVegCount = eligibleDemographics.filter((t) => {
-    const fVal = String(t.food || '').trim().toUpperCase();
-    return fVal === 'NON-VEG' || fVal === 'NON VEG' || fVal === 'NONVEG';
+    const fVal = String(t.food || '').trim().toUpperCase().replace(/[\s_]+/g, '-');
+    return fVal === 'NON-VEG' || fVal === 'NONVEG' || fVal === 'NON-VEGETARIAN';
   }).length;
   const maleCount = eligibleDemographics.filter((t) => {
     const gVal = String(t.gender || '').trim().toUpperCase();
-    return gVal === 'MALE' || gVal === 'M';
+    return gVal === 'MALE' || gVal === 'M' || gVal === 'BOY' || gVal === 'BOYS';
   }).length;
   const femaleCount = eligibleDemographics.filter((t) => {
     const gVal = String(t.gender || '').trim().toUpperCase();
-    return gVal === 'FEMALE' || gVal === 'F';
+    return gVal === 'FEMALE' || gVal === 'F' || gVal === 'GIRL' || gVal === 'GIRLS';
   }).length;
+  const unspecifiedFoodCount = Math.max(0, eligibleDemographics.length - vegCount - nonVegCount);
+  const unspecifiedGenderCount = Math.max(0, eligibleDemographics.length - maleCount - femaleCount);
 
   // Live Operational Metrics for Tiles
   const metrics = [
@@ -222,7 +228,8 @@ export default function Dashboard() {
         (Array.isArray(t.missingFields) && t.missingFields.length > 0) ||
         !t.roomNo)
   );
-  const link = (id) => <a className="link" onClick={() => navigate('trainee-profile', { id })}>{id}</a>;
+  const link = (id) =>
+    canTraineeSub('all') ? <a className="link" onClick={() => navigate('trainee-profile', { id })}>{id}</a> : <span>{id}</span>;
 
   return (
     <>
@@ -249,20 +256,20 @@ export default function Dashboard() {
       </div>
 
       {/* Alert banner for pending details */}
-      {pendingDetails.length > 0 && (
+      {pendingDetails.length > 0 && canTraineeSub('all') && (
         <div className="alert-banner bad" style={{ marginBottom: 16 }}>
           <Icon name="alert" size={20} />
           <div className="alert-text">
             <strong>{pendingDetails.length} trainee{pendingDetails.length > 1 ? 's have' : ' has'} pending profile details.</strong> Please review and complete missing records.
           </div>
-          <button className="btn btn-danger btn-sm" onClick={() => navigate('trainees', { details: 'pending' })}>
+          <button className="btn btn-danger btn-sm" onClick={() => navigate('trainees', { tab: 'all', details: 'pending' })}>
             View pending
           </button>
         </div>
       )}
 
       {/* Alert banner for incomplete trainees (Warden Completion) */}
-      {incompleteTrainees.length > 0 && (
+      {incompleteTrainees.length > 0 && canTraineeSub('incomplete') && (
         <div className="alert-banner" style={{ marginBottom: 16, background: '#fffbeb', border: '1.5px solid #f59e0b', color: '#92400e' }}>
           <Icon name="alert" size={20} />
           <div className="alert-text">
@@ -392,6 +399,25 @@ export default function Dashboard() {
 
           <Card title="8. Leave vs Outing Daily Distribution" sub="Past 5 days trainee movement outside hostel premises.">
             <LeaveVsOutingChart data={leaveVsOutingData} />
+          </Card>
+        </div>
+
+        {/* Row 5: Boys vs Girls & Veg vs Non-Veg Charts */}
+        <div className="grid-2" style={{ marginBottom: 14 }}>
+          <Card title="9. Boys vs Girls Distribution" sub="Trainee gender split across active hostel records.">
+            <BoysVsGirlsDonutChart
+              boys={maleCount}
+              girls={femaleCount}
+              unspecified={unspecifiedGenderCount}
+            />
+          </Card>
+
+          <Card title="10. Veg vs Non-Veg Distribution" sub="Trainee meal preference breakdown from database records.">
+            <VegVsNonVegDonutChart
+              veg={vegCount}
+              nonVeg={nonVegCount}
+              unspecified={unspecifiedFoodCount}
+            />
           </Card>
         </div>
 

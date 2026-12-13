@@ -8,6 +8,7 @@ import Trainees from './pages/Trainees.jsx';
 import NewTrainee from './pages/NewTrainee.jsx';
 import TraineeProfile from './pages/TraineeProfile.jsx';
 import Attendance from './pages/Attendance.jsx';
+import AttendanceReport from './pages/AttendanceReport.jsx';
 import { Leave, OutingVacate, Resignation, Remarks } from './pages/Records.jsx';
 import Reports from './pages/Reports.jsx';
 import Settings from './pages/Settings.jsx';
@@ -17,6 +18,7 @@ import ValidityReport from './pages/ValidityReport.jsx';
 import TraineeCardVerify from './pages/TraineeCardVerify.jsx';
 import PublicQrSelfService from './pages/PublicQrSelfService.jsx';
 import ModernLoader from './components/ModernLoader.jsx';
+import { UnauthorizedAccess } from './components/ui.jsx';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
 import ResetPassword from './pages/ResetPassword.jsx';
 import { api } from './utils/api.js';
@@ -29,6 +31,7 @@ const ROUTES = {
   'trainee-profile': TraineeProfile,
   review: TraineeReview,
   attendance: Attendance,
+  'attendance-report': AttendanceReport,
   leave: Leave,
   'outing-vacate': OutingVacate,
   resignation: Resignation,
@@ -144,6 +147,7 @@ export default function App() {
   if (hash.split('?')[0] === '#/qr/leave') return <PublicQrSelfService mode="leave" />;
   if (hash.split('?')[0] === '#/qr/outing') return <PublicQrSelfService mode="outing" />;
   if (hash.split('?')[0] === '#/qr/complaint') return <PublicQrSelfService mode="complaint" />;
+  if (hash.split('?')[0] === '#/qr/attendance') return <PublicQrSelfService mode="attendance" />;
 
   // Public ID card QR verification page (phone camera / normal QR reader) — no login.
   if (hash.startsWith('#/verify/')) {
@@ -159,28 +163,44 @@ export default function App() {
     if (session) {
       return (
         <Layout>
-          <ErrorBoundary key={reviewTraineeId}>
-            <TraineeReview traineeId={reviewTraineeId} />
-          </ErrorBoundary>
+          {can('review') ? (
+            <ErrorBoundary key={reviewTraineeId}>
+              <TraineeReview traineeId={reviewTraineeId} />
+            </ErrorBoundary>
+          ) : (
+            <UnauthorizedAccess
+              title="Pending Review Access Denied"
+              message="Your role does not have permission to access Pending Review."
+            />
+          )}
         </Layout>
       );
     }
     return <Login />;
   }
 
-  // Role permissions: if the current page is not allowed, fall back to the first allowed one.
+  // Role permissions: block unauthorized direct/route access with Unauthorized view (do not redirect away).
   const allowed = session ? navItems(config, can) : [];
-  const view = !session ? '' : can(route.view) ? route.view : (allowed[0] || {}).id;
-  const Page = ROUTES[view] || Dashboard;
+  const defaultLanding = route.view === 'dashboard' && !can('dashboard') && !hash.startsWith('#/') ? (allowed[0] || {}).id : '';
+  const effectiveView = !session ? '' : (defaultLanding || route.view);
+  const viewAllowed = !effectiveView ? false : can(effectiveView);
+  const Page = viewAllowed ? (ROUTES[effectiveView] || Dashboard) : null;
   return (
     <>
       {mustChange && <ForcePasswordChangeModal onComplete={() => setMustChange(false)} />}
       {session ? (
-        view ? (
+        effectiveView ? (
           <Layout>
-            <ErrorBoundary key={route.params.id || view}>
-              <Page key={route.params.id || view} />
-            </ErrorBoundary>
+            {viewAllowed && Page ? (
+              <ErrorBoundary key={route.params.id || effectiveView}>
+                <Page key={route.params.id || effectiveView} />
+              </ErrorBoundary>
+            ) : (
+              <UnauthorizedAccess
+                title="Page Access Denied"
+                message="Your current role does not have permission to access this section."
+              />
+            )}
           </Layout>
         ) : <div className="boot">Your role has no pages assigned. Ask the Super Admin.</div>
       ) : (

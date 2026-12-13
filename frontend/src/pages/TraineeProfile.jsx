@@ -3,7 +3,7 @@ import { QRCodeCanvas } from 'qrcode.react';
 import { useStore } from '../store.jsx';
 import { api } from '../utils/api.js';
 import { QUALIFICATIONS, SHIFTS } from '../data/constants.js';
-import { Avatar, Badge, Card, Icon, Table, formData } from '../components/ui.jsx';
+import { Avatar, Badge, Card, Icon, Table, UnauthorizedAccess, formData } from '../components/ui.jsx';
 import { CustomInput } from '../components/RegistrationForm.jsx';
 import PhotoCapture from '../components/PhotoCapture.jsx';
 import SearchableStateSelect from '../components/SearchableStateSelect.jsx';
@@ -850,13 +850,22 @@ function Qr({ t }) {
 
 /* ---------------- Profile shell ---------------- */
 export default function TraineeProfile() {
-  const { route, navigate, getTrainee, updateTrainee, deleteTrainee, isSuper, notify } = useStore();
+  const { route, navigate, getTrainee, updateTrainee, deleteTrainee, isSuper, notify, canTraineeSub } = useStore();
   const t = getTrainee(route.params.id);
   const [range, setRange] = useState({ from: addDays(todayStr(), -13), to: todayStr() });
   const [approving, setApproving] = useState(false);
   const [moving, setMoving] = useState(false);
   const [showIdCard, setShowIdCard] = useState(false);
   const [sendingEmail, setSendingEmail] = useState(false);
+
+  if (!canTraineeSub('all')) {
+    return (
+      <UnauthorizedAccess
+        title="Trainee Profile Access Denied"
+        message="Your role does not have permission to access All Trainees profiles."
+      />
+    );
+  }
 
   if (!t) {
     return <div className="empty-state">Trainee not found. <a className="link" onClick={() => navigate('trainees')}>Back to Trainees</a></div>;
@@ -918,13 +927,13 @@ export default function TraineeProfile() {
           </div>
         </div>
         <div className="profile-head-actions">
-          {t.hostelStatus === 'PENDING REVIEW' && <button className="btn btn-primary btn-sm" onClick={() => setApproving(true)}><Icon name="check" size={14} /> Approve</button>}
+          {t.hostelStatus === 'PENDING REVIEW' && canTraineeSub('rooms') && <button className="btn btn-primary btn-sm" onClick={() => setApproving(true)}><Icon name="check" size={14} /> Approve</button>}
           {['ON LEAVE', 'OUTING', 'TEMPORARY VACATE'].includes(t.hostelStatus) && (
             <button className="btn btn-primary btn-sm" onClick={() => { updateTrainee(traineeKey, { hostelStatus: 'ACTIVE' }); notify(`${t.name} marked as returned (ACTIVE).`); }}>
               <Icon name="check" size={14} /> Mark Returned
             </button>
           )}
-          {t.roomNo && <button className="btn btn-ghost btn-sm" onClick={() => setMoving(true)}><Icon name="bed" size={14} /> Change Room</button>}
+          {t.roomNo && canTraineeSub('rooms') && <button className="btn btn-ghost btn-sm" onClick={() => setMoving(true)}><Icon name="bed" size={14} /> Change Room</button>}
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => setShowIdCard(true)}

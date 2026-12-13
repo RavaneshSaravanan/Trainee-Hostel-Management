@@ -9,11 +9,14 @@ import {
   DEFAULT_EMAIL_VERIFICATION_CONTROL,
   DEFAULT_IDCARD_TEMPLATE,
   DEFAULT_ORG_BRANDING,
+  DEFAULT_TRAINEE_PERMISSIONS,
   FONTS,
   PAGES,
   SUPER_ROLE,
   THEME_PRESETS,
+  TRAINEE_SUB_PERMISSIONS,
   WIDGET_LABELS,
+  normalizeTraineePermissions,
 } from '../data/defaults.js';
 import { Badge, Card, Icon, Modal, Table } from '../components/ui.jsx';
 import { resizeBackground, resizeImage } from '../utils/image.js';
@@ -384,18 +387,61 @@ function Users() {
 function Roles() {
   const { roles, setRoles, users, notify } = useStore();
   const [name, setName] = useState('');
-  const upd = (id, patch) => setRoles((p) => p.map((r) => (r.id === id ? { ...r, ...patch } : r)));
-  const label = (id) => PAGES.find((p) => p.id === id).label;
-  const toggle = (r, pid, on) => upd(r.id, { pages: on ? [...r.pages, pid] : r.pages.filter((x) => x !== pid) });
+  const [expandedTrainees, setExpandedTrainees] = useState({});
+
+  const upd = (id, patch) =>
+    setRoles((p) =>
+      p.map((r) => {
+        if (r.id !== id) return r;
+        if (r.id === SUPER_ROLE) return r;
+        return { ...r, ...patch };
+      })
+    );
+
+  const label = (id) => (PAGES.find((p) => p.id === id) || {}).label || id;
+
+  const toggle = (r, pid, on) => {
+    if (r.id === SUPER_ROLE) return;
+    const currentPages = Array.isArray(r.pages) ? r.pages : [];
+    const nextPages = on
+      ? Array.from(new Set([...currentPages, pid]))
+      : currentPages.filter((x) => x !== pid);
+    // Preserve saved traineePermissions intact even when parent 'trainees' is turned OFF
+    upd(r.id, { pages: nextPages });
+  };
+
+  const toggleTraineeSub = (r, subKey, on) => {
+    if (r.id === SUPER_ROLE) return;
+    const current = normalizeTraineePermissions(r.traineePermissions);
+    upd(r.id, {
+      traineePermissions: {
+        ...current,
+        [subKey]: on,
+      },
+    });
+  };
+
   return (
     <>
       <Card title="Add a new role" sub="Then tick the pages that role can open.">
-        <form className="inline-form" onSubmit={(e) => {
-          e.preventDefault();
-          if (!name.trim()) return;
-          setRoles((p) => [...p, { id: `r${Date.now().toString(36)}`, name: name.trim(), pages: ['dashboard', 'trainees', 'attendance'] }]);
-          setName(''); notify('Role added — now tick its pages.');
-        }}>
+        <form
+          className="inline-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!name.trim()) return;
+            setRoles((p) => [
+              ...p,
+              {
+                id: `r${Date.now().toString(36)}`,
+                name: name.trim(),
+                pages: ['dashboard', 'trainees', 'attendance'],
+                traineePermissions: { ...DEFAULT_TRAINEE_PERMISSIONS },
+              },
+            ]);
+            setName('');
+            notify('Role added — now tick its pages.');
+          }}
+        >
           <input className="input" placeholder="e.g. Supervisor, Accountant…" value={name} onChange={(e) => setName(e.target.value)} />
           <button className="btn btn-primary" type="submit"><Icon name="plus" size={14} /> Add role</button>
         </form>
@@ -403,20 +449,130 @@ function Roles() {
       {roles.map((r) => {
         const locked = r.id === SUPER_ROLE;
         const inUse = users.some((u) => u.roleId === r.id);
+        const parentOn = locked || (Array.isArray(r.pages) && r.pages.includes('trainees'));
+        const traineePerms = locked ? DEFAULT_TRAINEE_PERMISSIONS : normalizeTraineePermissions(r.traineePermissions);
+        const isExpanded = expandedTrainees[r.id] !== false;
+        const enabledChildCount = TRAINEE_SUB_PERMISSIONS.filter((s) => traineePerms[s.key]).length;
+
         return (
-          <Card key={r.id} title={<>{r.name} {locked && <span className="chip">All access · locked</span>}</>}
-            action={!r.system && <button className="btn btn-danger btn-xs" onClick={() => {
-              if (inUse) { notify('Move this role\'s members to another role first.'); return; }
-              setRoles((p) => p.filter((x) => x.id !== r.id));
-            }}><Icon name="trash" size={13} /> Delete</button>}>
-            {!locked && <input className="input" style={{ maxWidth: 280, marginBottom: 12 }} value={r.name} onChange={(e) => upd(r.id, { name: e.target.value })} />}
+          <Card
+            key={r.id}
+            title={<>{r.name} {locked && <span className="chip">All access · locked</span>}</>}
+            action={
+              !r.system && (
+                <button
+                  className="btn btn-danger btn-xs"
+                  onClick={() => {
+                    if (inUse) {
+                      notify("Move this role's members to another role first.");
+                      return;
+                    }
+                    setRoles((p) => p.filter((x) => x.id !== r.id));
+                  }}
+                >
+                  <Icon name="trash" size={13} /> Delete
+                </button>
+              )
+            }
+          >
+            {!locked && (
+              <input
+                className="input"
+                style={{ maxWidth: 280, marginBottom: 12 }}
+                value={r.name}
+                onChange={(e) => upd(r.id, { name: e.target.value })}
+              />
+            )}
+
             <div className="perm-checks">
-              {ASSIGNABLE_PAGES.map((pid) => (
-                <label className="switch-row" key={pid}>
-                  <input type="checkbox" disabled={locked} checked={locked || r.pages.includes(pid)} onChange={(e) => toggle(r, pid, e.target.checked)} />
-                  <span>{label(pid)}</span>
-                </label>
-              ))}
+              {ASSIGNABLE_PAGES.map((pid) => {
+                if (pid === 'trainees') {
+                  return (
+                    <div key={pid} className="perm-nested-box">
+                      <div className="perm-parent-row">
+                        <label className="switch-row" style={{ flex: 1 }}>
+                          <input
+                            type="checkbox"
+                            disabled={locked}
+                            checked={parentOn}
+                            onChange={(e) => toggle(r, 'trainees', e.target.checked)}
+                          />
+                          <span style={{ fontWeight: 700, color: 'var(--gray-900)' }}>{label(pid)}</span>
+                          <span className={`perm-state-pill ${parentOn ? 'on' : 'off'}`}>
+                            {parentOn ? 'ON' : 'OFF'}
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs"
+                          onClick={() => setExpandedTrainees((prev) => ({ ...prev, [r.id]: !isExpanded }))}
+                          aria-label={isExpanded ? 'Collapse Trainee permissions' : 'Expand Trainee permissions'}
+                          style={{ padding: '4px 8px' }}
+                        >
+                          {enabledChildCount}/4 Pages {isExpanded ? '▾' : '▸'}
+                        </button>
+                      </div>
+
+                      {isExpanded && (
+                        <div className={`perm-child-tree ${!parentOn ? 'disabled-parent' : ''}`}>
+                          {!parentOn && (
+                            <div className="perm-parent-hint">
+                              Parent <strong>Trainees</strong> permission is OFF — all 4 trainee pages are blocked. Saved child settings below remain preserved.
+                            </div>
+                          )}
+                          <div className="perm-child-list">
+                            {TRAINEE_SUB_PERMISSIONS.map((sub, idx) => {
+                              const childSavedOn = Boolean(traineePerms[sub.key]);
+                              const effectiveOn = locked || (parentOn && childSavedOn);
+                              const isLast = idx === TRAINEE_SUB_PERMISSIONS.length - 1;
+                              return (
+                                <label
+                                  key={sub.key}
+                                  className={`switch-row perm-child-row ${!parentOn ? 'muted' : ''}`}
+                                  title={
+                                    locked
+                                      ? 'Super Admin permissions are locked ON'
+                                      : !parentOn
+                                      ? 'Turn Trainees ON to configure or activate this page'
+                                      : `Toggle ${sub.label}`
+                                  }
+                                >
+                                  <span className="perm-tree-branch" aria-hidden="true">
+                                    {isLast ? '└──' : '├──'}
+                                  </span>
+                                  <input
+                                    type="checkbox"
+                                    disabled={locked || !parentOn}
+                                    checked={locked || childSavedOn}
+                                    onChange={(e) => toggleTraineeSub(r, sub.key, e.target.checked)}
+                                  />
+                                  <span style={{ flex: 1 }}>{sub.label}</span>
+                                  <span className={`perm-state-pill ${effectiveOn ? 'on' : 'off'}`}>
+                                    {locked ? 'ON (Locked)' : effectiveOn ? 'ON' : childSavedOn ? 'OFF (Parent)' : 'OFF'}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                const checked = locked || (Array.isArray(r.pages) && r.pages.includes(pid));
+                return (
+                  <label className="switch-row" key={pid}>
+                    <input
+                      type="checkbox"
+                      disabled={locked}
+                      checked={checked}
+                      onChange={(e) => toggle(r, pid, e.target.checked)}
+                    />
+                    <span>{label(pid)}</span>
+                  </label>
+                );
+              })}
             </div>
           </Card>
         );

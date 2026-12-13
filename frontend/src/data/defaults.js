@@ -6,6 +6,7 @@ export const PAGES = [
   { id: 'trainees', label: 'Trainees', icon: 'users' },
   { id: 'trainee-new', label: 'New Trainee', icon: 'userPlus' },
   { id: 'attendance', label: 'Attendance', icon: 'checkSquare' },
+  { id: 'attendance-report', label: 'Attendance Report', icon: 'bar' },
   { id: 'leave', label: 'Leave', icon: 'calendarX' },
   { id: 'outing-vacate', label: 'Outing / Vacate', icon: 'arrowBox' },
   { id: 'resignation', label: 'Resignation', icon: 'doorExit' },
@@ -19,10 +20,84 @@ export const ASSIGNABLE_PAGES = PAGES.map((p) => p.id);
 
 export const SUPER_ROLE = 'superadmin';
 
+export const TRAINEE_SUB_PERMISSIONS = [
+  { key: 'all', tab: 'all', label: 'All Trainees' },
+  { key: 'incomplete', tab: 'incomplete', label: 'Incomplete Details' },
+  { key: 'pending', tab: 'pending', label: 'Pending Review' },
+  { key: 'rooms', tab: 'rooms', label: 'Room Management' },
+];
+
+export const DEFAULT_TRAINEE_PERMISSIONS = {
+  all: true,
+  incomplete: true,
+  pending: true,
+  rooms: true,
+};
+
+export function normalizeTraineePermissions(tp) {
+  const src = tp && typeof tp === 'object' ? tp : {};
+  return {
+    all: src.all !== false,
+    incomplete: src.incomplete !== false,
+    pending: src.pending !== false,
+    rooms: src.rooms !== false,
+  };
+}
+
+export function normalizeRole(role) {
+  if (!role || typeof role !== 'object') return role;
+  const pages = Array.isArray(role.pages) ? Array.from(new Set(role.pages)) : [];
+  if (role.id === SUPER_ROLE) {
+    return {
+      ...role,
+      pages: [...ASSIGNABLE_PAGES],
+      traineePermissions: { ...DEFAULT_TRAINEE_PERMISSIONS },
+    };
+  }
+  return {
+    ...role,
+    pages,
+    traineePermissions: normalizeTraineePermissions(role.traineePermissions),
+  };
+}
+
+export function hasTraineesParent(role) {
+  if (!role) return false;
+  if (role.id === SUPER_ROLE) return true;
+  return Array.isArray(role.pages) && role.pages.includes('trainees');
+}
+
+export function hasTraineeSubPermission(role, key) {
+  if (!role) return false;
+  if (role.id === SUPER_ROLE) return true;
+  if (!hasTraineesParent(role)) return false;
+  const perms = normalizeTraineePermissions(role.traineePermissions);
+  return Boolean(perms[key]);
+}
+
+export function hasAnyTraineePermission(role) {
+  if (!role) return false;
+  if (role.id === SUPER_ROLE) return true;
+  if (!hasTraineesParent(role)) return false;
+  return TRAINEE_SUB_PERMISSIONS.some((s) => hasTraineeSubPermission(role, s.key));
+}
+
 export const DEFAULT_ROLES = [
-  { id: 'superadmin', name: 'Super Admin', system: true, pages: ASSIGNABLE_PAGES },
+  {
+    id: 'superadmin',
+    name: 'Super Admin',
+    system: true,
+    pages: ASSIGNABLE_PAGES,
+    traineePermissions: { ...DEFAULT_TRAINEE_PERMISSIONS },
+  },
   // Warden: everything except Reports
-  { id: 'warden', name: 'Warden', system: true, pages: ASSIGNABLE_PAGES.filter((p) => p !== 'reports') },
+  {
+    id: 'warden',
+    name: 'Warden',
+    system: true,
+    pages: ASSIGNABLE_PAGES.filter((p) => p !== 'reports'),
+    traineePermissions: { ...DEFAULT_TRAINEE_PERMISSIONS },
+  },
 ];
 
 export const THEME_PRESETS = {

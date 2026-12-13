@@ -12,8 +12,8 @@ import {
   getDbStatus,
   pingDB,
   scheduleReconnect,
-  getActiveConnectPromise,
   resetIfWedged,
+  ensureDbConnected,
 } from './config/db.js';
 import { Trainee } from './models/Trainee.js';
 import { seedDatabase } from './seed.js';
@@ -25,6 +25,7 @@ import stateRoutes from './routes/state.js';
 import reportsRoutes from './routes/reports.js';
 import approvalRoutes from './routes/approval.js';
 import attendanceRoutes from './routes/attendanceRoutes.js';
+import attendanceReportRoutes from './routes/attendanceReportRoutes.js';
 import validityRoutes from './routes/validity.js';
 import recordsRoutes from './routes/recordsRoutes.js';
 import bulkImportRoutes from './routes/bulkImportRoutes.js';
@@ -169,7 +170,7 @@ app.get(['/api/health/db', '/api/ready'], async (req, res) => {
 });
 
 // Database readiness check for API routes
-app.use('/api', (req, res, next) => {
+app.use('/api', async (req, res, next) => {
   // Allow health/readiness probes without blocking
   if (req.path === '/health' || req.path === '/health/db' || req.path === '/ready') {
     return next();
@@ -179,64 +180,19 @@ app.use('/api', (req, res, next) => {
     return next();
   }
 
-  // If currently connecting, wait briefly for the active connection promise or event
-  if (mongoose.connection.readyState === 2) {
-    resetIfWedged();
-    const activePromise = getActiveConnectPromise();
-    if (activePromise) {
-      Promise.race([
-        activePromise.then(() => mongoose.connection.readyState === 1),
-        new Promise((resolve) => setTimeout(() => resolve(mongoose.connection.readyState === 1), 8000)),
-      ])
-        .then((connected) => {
-          if (res.headersSent) return;
-          if (connected || mongoose.connection.readyState === 1) return next();
-          return res.status(503).json({
-            error: 'Database is initializing. Please try again in a moment.',
-            code: 'DATABASE_INITIALIZING',
-            retryable: true,
-          });
-        })
-        .catch(() => {
-          if (res.headersSent) return;
-          return res.status(503).json({
-            error: 'Database service temporarily unavailable. Please retry shortly.',
-            code: 'DATABASE_UNAVAILABLE',
-            retryable: true,
-          });
-        });
-      return;
-    }
+  resetIfWedged();
 
-    let settled = false;
-    const finish = (connected) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      mongoose.connection.off('connected', onConnect);
-      if (connected && !res.headersSent) {
-        return next();
-      }
-      if (!res.headersSent) {
-        return res.status(503).json({
-          error: 'Database is initializing. Please try again in a moment.',
-          code: 'DATABASE_INITIALIZING',
-          retryable: true,
-        });
-      }
-    };
-    const onConnect = () => finish(true);
-    const timer = setTimeout(() => finish(mongoose.connection.readyState === 1), 5000);
-    mongoose.connection.once('connected', onConnect);
-    res.on('close', () => {
-      settled = true;
-      clearTimeout(timer);
-      mongoose.connection.off('connected', onConnect);
-    });
-    return;
+  try {
+    const connected = await ensureDbConnected(10000);
+    if (res.headersSent) return;
+    if (connected || mongoose.connection.readyState === 1) {
+      return next();
+    }
+  } catch {
+    // Handled by 503 response below
   }
 
-  // Disconnected / disconnecting: schedule bounded background reconnect and return 503
+  if (res.headersSent) return;
   scheduleReconnect({ fromRequest: true });
   return res.status(503).json({
     error: 'Database service temporarily unavailable. Reconnecting — please retry shortly.',
@@ -253,6 +209,7 @@ app.use('/api', stateRoutes);
 app.use('/api', reportsRoutes);
 app.use('/api', approvalRoutes);
 app.use('/api', attendanceRoutes);
+app.use('/api', attendanceReportRoutes);
 app.use('/api', validityRoutes);
 app.use('/api', recordsRoutes);
 app.use('/api', bulkImportRoutes);

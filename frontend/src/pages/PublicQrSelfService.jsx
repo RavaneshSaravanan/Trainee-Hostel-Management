@@ -7,6 +7,16 @@ import { currentTimeStr, fmtDate, todayStr } from '../utils/dates.js';
 import { resizeImage } from '../utils/image.js';
 import { Icon } from '../components/ui.jsx';
 
+const ATTENDANCE_SHIFTS = [
+  { value: 'A', label: 'A' },
+  { value: 'B', label: 'B' },
+  { value: 'C', label: 'C' },
+  { value: 'WO', label: 'Week Off' },
+  { value: 'L', label: 'Leave' },
+  { value: 'G', label: 'G' },
+  { value: '12HRS', label: '12 Hours' },
+];
+
 const MODE_META = {
   leave: {
     title: 'Hostel Leave Self-Service',
@@ -22,6 +32,11 @@ const MODE_META = {
     title: 'Hostel Complaint Self-Service',
     subtitle: 'Submit a hostel maintenance or facility complaint.',
     icon: 'message',
+  },
+  attendance: {
+    title: 'Hostel Daily Attendance',
+    subtitle: 'Enter your Trainee ID, confirm your name, and select your shift.',
+    icon: 'checkSquare',
   },
 };
 
@@ -83,6 +98,9 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
     attachmentName: '',
   });
 
+  // Shift MUST start unselected so the trainee explicitly chooses one of the 7 options
+  const [attendanceShift, setAttendanceShift] = useState('');
+
   const [submitResult, setSubmitResult] = useState(null);
 
   useEffect(() => {
@@ -101,6 +119,7 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
     setConfirmed(null);
     setErrorMsg('');
     setSubmitResult(null);
+    setAttendanceShift('');
   };
 
   const handleLookupSubmit = async (e) => {
@@ -252,6 +271,30 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
       setStep('done');
     } catch (err) {
       setErrorMsg(err.message || 'Failed to submit complaint.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleAttendanceSubmit = async (e) => {
+    e.preventDefault();
+    if (submitting || !confirmed?.confirmToken) return;
+    if (!attendanceShift) {
+      setErrorMsg('Please select your shift before submitting attendance.');
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const res = await api('/api/public/qr/attendance', {
+        method: 'POST',
+        body: { confirmToken: confirmed.confirmToken, shift: attendanceShift },
+        auth: false,
+      });
+      setSubmitResult(res);
+      setStep('done');
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to submit attendance.');
     } finally {
       setSubmitting(false);
     }
@@ -763,6 +806,144 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
             </form>
           )}
 
+          {/* STEP 3D: Daily Attendance Form (No shift pre-selected) */}
+          {step === 'form' && mode === 'attendance' && t && (
+            <form onSubmit={handleAttendanceSubmit}>
+              <div className="two-col" style={{ marginBottom: 12 }}>
+                <div>
+                  <label className="field-label">Trainee ID Number</label>
+                  <input className="input" value={t.traineeId || '—'} readOnly disabled />
+                </div>
+                <div>
+                  <label className="field-label">Trainee Name</label>
+                  <input className="input" value={t.traineeName || '—'} readOnly disabled />
+                </div>
+              </div>
+
+              <div className="two-col" style={{ marginBottom: 12 }}>
+                <div>
+                  <label className="field-label">Hostel Name</label>
+                  <input className="input" value={t.hostel || 'Not Allocated'} readOnly disabled />
+                </div>
+                <div>
+                  <label className="field-label">Room Number</label>
+                  <input className="input" value={t.roomNo || '—'} readOnly disabled />
+                </div>
+              </div>
+
+              <div className="two-col" style={{ marginBottom: 14 }}>
+                <div>
+                  <label className="field-label">Attendance Date (System)</label>
+                  <input
+                    className="input"
+                    value={fmtDate(confirmed?.serverDate || todayStr())}
+                    readOnly
+                    disabled
+                  />
+                </div>
+                <div>
+                  <label className="field-label">Recording Time (Server)</label>
+                  <input
+                    className="input"
+                    value={
+                      confirmed?.serverTimestamp
+                        ? new Date(confirmed.serverTimestamp).toLocaleTimeString('en-IN', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: true,
+                          })
+                        : currentTimeStr()
+                    }
+                    readOnly
+                    disabled
+                  />
+                </div>
+              </div>
+
+              {confirmed?.todayAttendance && (
+                <div
+                  className="notice"
+                  style={{
+                    marginBottom: 14,
+                    background: '#fffbeb',
+                    borderColor: '#fde68a',
+                    color: '#92400e',
+                  }}
+                >
+                  Attendance already recorded for today ({fmtDate(confirmed.todayAttendance.date)} ·{' '}
+                  <strong>
+                    {ATTENDANCE_SHIFTS.find((s) => s.value === confirmed.todayAttendance.shift)?.label ||
+                      confirmed.todayAttendance.shift}
+                  </strong>
+                  ). Duplicate submission for the same date/shift is blocked.
+                </div>
+              )}
+
+              <div style={{ marginBottom: 14 }}>
+                <label className="field-label">Select Your Shift *</label>
+                <div
+                  role="radiogroup"
+                  aria-label="Select Your Shift"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(115px, 1fr))',
+                    gap: 8,
+                    marginTop: 6,
+                  }}
+                >
+                  {ATTENDANCE_SHIFTS.map((opt) => {
+                    const selected = attendanceShift === opt.value;
+                    return (
+                      <label
+                        key={opt.value}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: `1.5px solid ${selected ? 'var(--purple-600, #7c3aed)' : 'var(--gray-300, #cbd5e1)'}`,
+                          background: selected ? 'var(--purple-50, #f5f3ff)' : '#ffffff',
+                          color: selected ? 'var(--purple-900, #2e1065)' : 'var(--gray-800, #1e293b)',
+                          fontWeight: selected ? 700 : 600,
+                          fontSize: 13.5,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="radio"
+                          name="attendanceShift"
+                          value={opt.value}
+                          checked={selected}
+                          onChange={() => {
+                            setAttendanceShift(opt.value);
+                            if (errorMsg) setErrorMsg('');
+                          }}
+                          style={{ accentColor: 'var(--purple-600, #7c3aed)' }}
+                        />
+                        <span>{opt.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
+                <button type="button" className="btn btn-ghost" onClick={resetToLookup} disabled={submitting}>
+                  Change ID
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  style={{ flex: 1, justifyContent: 'center' }}
+                  disabled={submitting || !attendanceShift}
+                >
+                  {submitting ? 'Submitting Attendance…' : 'Submit Attendance'}
+                </button>
+              </div>
+            </form>
+          )}
+
           {/* STEP 4: Success Confirmation */}
           {step === 'done' && submitResult && (
             <div style={{ textAlign: 'center', padding: '12px 0' }}>
@@ -773,6 +954,31 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
               <p className="muted" style={{ margin: '0 0 12px', fontSize: 14 }}>
                 {submitResult.message}
               </p>
+              {mode === 'attendance' && submitResult.record && (
+                <div
+                  style={{
+                    textAlign: 'left',
+                    background: '#f8fafc',
+                    border: '1px solid var(--border, #e2e8f0)',
+                    borderRadius: 10,
+                    padding: '12px 14px',
+                    marginBottom: 16,
+                    fontSize: 13,
+                    display: 'grid',
+                    gap: 6,
+                  }}
+                >
+                  <div><strong>Trainee:</strong> {submitResult.record.traineeName} ({submitResult.record.traineeId})</div>
+                  <div><strong>Hostel / Room:</strong> {submitResult.record.hostel || 'Not Allocated'}{submitResult.record.roomNo ? ` · Room ${submitResult.record.roomNo}` : ''}</div>
+                  <div><strong>Shift &amp; Status:</strong> {submitResult.record.shiftLabel} ({submitResult.record.attendanceStatus})</div>
+                  <div>
+                    <strong>Recorded At:</strong> {fmtDate(submitResult.record.date)}{' '}
+                    {submitResult.record.scannedAt
+                      ? `· ${new Date(submitResult.record.scannedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}`
+                      : ''}
+                  </div>
+                </div>
+              )}
               {(submitResult.complaintId || submitResult.record?.id) && (
                 <div style={{ display: 'inline-block', background: '#f5f3ff', border: '1px solid #ddd6fe', padding: '8px 14px', borderRadius: 8, fontFamily: 'monospace', fontWeight: 700, color: '#4c1d95', marginBottom: 16 }}>
                   Reference ID: {submitResult.complaintId || submitResult.record.id}

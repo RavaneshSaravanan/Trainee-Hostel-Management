@@ -10,7 +10,60 @@ import { nextId, todayStr, daysDiff } from './utils/dates.js';
 import { addThreeCalendarMonths } from './utils/validity.js';
 import { api, getToken, setToken } from './utils/api.js';
 import { applyTheme } from './utils/theme.js';
-import { DEFAULT_CONFIG, DEFAULT_ROLES, SUPER_ROLE, withDefaults } from './data/defaults.js';
+import {
+  DEFAULT_CONFIG,
+  DEFAULT_ROLES,
+  DEFAULT_TRAINEE_PERMISSIONS,
+  SUPER_ROLE,
+  TRAINEE_SUB_PERMISSIONS,
+  hasAnyTraineePermission,
+  hasTraineeSubPermission,
+  hasTraineesParent,
+  normalizeRole,
+  normalizeTraineePermissions,
+  withDefaults,
+} from './data/defaults.js';
+
+const HASH_TAB_MAP = {
+  all: 'all',
+  incomplete: 'incomplete',
+  'incomplete-details': 'incomplete',
+  pending: 'pending',
+  'pending-review': 'pending',
+  rooms: 'rooms',
+  'room-management': 'rooms',
+};
+
+function parseProtectedRouteFromHash(rawHash) {
+  const h = String(rawHash || '').trim();
+  if (!h.startsWith('#/')) return null;
+  const [pathPart, queryPart = ''] = h.slice(2).split('?');
+  const segs = pathPart.split('/').map((s) => decodeURIComponent(s).trim()).filter(Boolean);
+  if (segs.length === 0) return null;
+  const root = segs[0].toLowerCase();
+  const qs = new URLSearchParams(queryPart);
+
+  if (root === 'trainees') {
+    const rawTab = (segs[1] || qs.get('tab') || '').toLowerCase();
+    const mapped = HASH_TAB_MAP[rawTab];
+    return {
+      view: 'trainees',
+      params: mapped ? { tab: mapped } : rawTab ? { tab: rawTab } : {},
+    };
+  }
+  if (root === 'trainee-profile' && segs[1]) {
+    return { view: 'trainee-profile', params: { id: segs[1] } };
+  }
+  if (root === 'review' && segs[1]) {
+    return { view: 'review', params: { id: segs[1] } };
+  }
+  if (
+    ['dashboard', 'trainee-new', 'attendance', 'attendance-report', 'leave', 'outing-vacate', 'resignation', 'remarks', 'validity', 'reports', 'settings', 'console'].includes(root)
+  ) {
+    return { view: root, params: {} };
+  }
+  return null;
+}
 
 const Ctx = createContext(null);
 export const useStore = () => useContext(Ctx);
@@ -20,11 +73,11 @@ const EMPTY_DB = { hostels: [], trainees: [], attendance: [], leaves: [], outing
 export function StoreProvider({ children }) {
   const [db, setDbRaw] = useState(EMPTY_DB);
   const [config, setConfigRaw] = useState(DEFAULT_CONFIG);
-  const [roles, setRolesRaw] = useState(DEFAULT_ROLES);
+  const [roles, setRolesRaw] = useState(() => DEFAULT_ROLES.map(normalizeRole));
   const [users, setUsers] = useState([]);
   const [session, setSession] = useState(null); // { id, name, username, roleId }
   const [booting, setBooting] = useState(true);
-  const [route, setRoute] = useState({ view: 'dashboard', params: {} });
+  const [route, setRoute] = useState(() => parseProtectedRouteFromHash(window.location.hash) || { view: 'dashboard', params: {} });
   const [toast, setToast] = useState('');
   const [syncError, setSyncError] = useState('');
   const timer = useRef(null);
@@ -51,7 +104,8 @@ export function StoreProvider({ children }) {
     rev.current = s.rev;
     setDbRaw({ ...EMPTY_DB, ...s.db });
     setConfigRaw(withDefaults(s.config));
-    setRolesRaw(s.roles);
+    const srvRoles = Array.isArray(s.roles) && s.roles.length > 0 ? s.roles : DEFAULT_ROLES;
+    setRolesRaw(srvRoles.map(normalizeRole));
     setUsers(s.users || []);
   }, []);
 
@@ -76,16 +130,22 @@ export function StoreProvider({ children }) {
       try {
         if (getToken()) {
           let s;
-          try {
-            s = await api('/api/state');
-          } catch (firstErr) {
-            if (firstErr?.status === 503) {
-              await new Promise((r) => setTimeout(r, 2500));
+          let lastBootErr;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
               s = await api('/api/state');
-            } else {
-              throw firstErr;
+              lastBootErr = null;
+              break;
+            } catch (err) {
+              lastBootErr = err;
+              if (err?.status === 503 && attempt < 2) {
+                await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+              } else {
+                throw err;
+              }
             }
           }
+          if (lastBootErr) throw lastBootErr;
           const me = JSON.parse(localStorage.getItem('hostel_me') || 'null');
           if (me) { applyServer(s); setSession(me); }
         }
@@ -122,7 +182,12 @@ export function StoreProvider({ children }) {
       rev.current = res.rev;
       retryCount.current = 0;
       setSyncError('');
-      if (!dirty.current) { setDbRaw({ ...EMPTY_DB, ...res.db }); } // pick up rows other devices added
+      if (!dirty.current) {
+        setDbRaw({ ...EMPTY_DB, ...res.db });
+        if (Array.isArray(res.roles) && res.roles.length > 0) {
+          setRolesRaw(res.roles.map(normalizeRole));
+        }
+      } // pick up rows/roles from server
     } catch (e) {
       if (e.status === 401) {
         retryCount.current = 0;
@@ -167,27 +232,77 @@ export function StoreProvider({ children }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
+  // ---------- direct hash route sync ----------
+  useEffect(() => {
+    const syncHash = () => {
+      const parsed = parseProtectedRouteFromHash(window.location.hash);
+      if (parsed) {
+        setRoute(parsed);
+        window.scrollTo(0, 0);
+      }
+    };
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
+  }, []);
+
   // ---------- auth + permissions ----------
-  const role = session ? roles.find((r) => r.id === session.roleId) : null;
+  const rawRole = session ? roles.find((r) => r.id === session.roleId) : null;
+  const role = rawRole ? normalizeRole(rawRole) : null;
   const isSuper = !!session && session.roleId === SUPER_ROLE;
   const roleName = role ? role.name : '';
-  const pageOf = (view) => (view === 'trainee-profile' || view === 'review' ? 'trainees' : view);
+  const canTraineesParent = isSuper || hasTraineesParent(role);
+  const canTraineeSub = useCallback(
+    (subKey) => {
+      if (!session) return false;
+      if (isSuper) return true;
+      return hasTraineeSubPermission(role, subKey);
+    },
+    [session, isSuper, role]
+  );
+  const allowedTraineeTabs = TRAINEE_SUB_PERMISSIONS
+    .filter((s) => isSuper || hasTraineeSubPermission(role, s.key))
+    .map((s) => s.tab);
+
   const can = (view) => {
     if (!session) return false;
-    const p = pageOf(view);
-    if (p === 'console') return isSuper;
-    return isSuper || !!(role && role.pages.includes(p));
+    if (view === 'console') return isSuper;
+    if (view === 'trainees') return isSuper || hasAnyTraineePermission(role);
+    if (view === 'trainee-profile') return isSuper || hasTraineeSubPermission(role, 'all');
+    if (view === 'review') return isSuper || hasTraineeSubPermission(role, 'pending');
+    return isSuper || !!(role && Array.isArray(role.pages) && role.pages.includes(view));
   };
 
   const login = async (username, password) => {
-    const { token, user } = await api('/api/login', { method: 'POST', body: { username, password }, auth: false });
+    let loginRes;
+    try {
+      loginRes = await api('/api/login', { method: 'POST', body: { username, password }, auth: false });
+    } catch (err) {
+      if (err?.status === 503) {
+        await new Promise((r) => setTimeout(r, 1500));
+        loginRes = await api('/api/login', { method: 'POST', body: { username, password }, auth: false });
+      } else {
+        throw err;
+      }
+    }
+    const { token, user } = loginRes;
     setToken(token);
-    const s = await api('/api/state');
+    let s;
+    try {
+      s = await api('/api/state');
+    } catch (err) {
+      if (err?.status === 503) {
+        await new Promise((r) => setTimeout(r, 1500));
+        s = await api('/api/state');
+      } else {
+        throw err;
+      }
+    }
     applyServer(s);
     const me = { id: user.id, name: user.name, username: user.username, roleId: user.roleId };
     localStorage.setItem('hostel_me', JSON.stringify(me));
     setSession(me);
-    setRoute({ view: 'dashboard', params: {} });
+    const parsed = parseProtectedRouteFromHash(window.location.hash);
+    setRoute(parsed || { view: 'dashboard', params: {} });
   };
   const logout = () => { localStorage.removeItem('hostel_me'); dropSession(); };
 
@@ -769,6 +884,7 @@ export function StoreProvider({ children }) {
 
   const value = {
     db, config, roles, users, session, route, toast, booting, syncError, setSyncError, isSuper, roleName, can,
+    canTraineesParent, canTraineeSub, allowedTraineeTabs,
     setConfig, setRoles, refreshState,
     login, logout, navigate, notify,
     getTrainee, actor,

@@ -8,7 +8,7 @@ import { ImportBatch } from '../models/ImportBatch.js';
 import { RoomHistory } from '../models/RoomHistory.js';
 import { Config } from '../models/Config.js';
 import { bumpRev } from '../models/Meta.js';
-import { auth, requireSuper } from '../middleware/auth.js';
+import { auth, requireSuper, requireTraineePermission } from '../middleware/auth.js';
 import { nextId, todayStr } from '../utils/dates.js';
 import { addThreeCalendarMonths } from '../utils/validity.js';
 import { encryptAadhaar, maskAadhaar, hashAadhaar } from '../utils/encryption.js';
@@ -843,7 +843,7 @@ function sanitizeIncompleteTrainee(t) {
   return doc;
 }
 
-router.get('/warden/incomplete-trainees', auth, async (req, res) => {
+router.get('/warden/incomplete-trainees', auth, requireTraineePermission('incomplete'), async (req, res) => {
   try {
     const u = req.user;
     const isSuper = u.roleId === 'superadmin' || u.roleId === 'admin';
@@ -903,7 +903,7 @@ router.get('/warden/incomplete-trainees', auth, async (req, res) => {
 });
 
 // ---------------- 6. Warden Complete & Finalize Trainee Details ----------------
-router.put('/warden/complete-trainee/:traineeId', auth, async (req, res) => {
+router.put('/warden/complete-trainee/:traineeId', auth, requireTraineePermission('incomplete'), async (req, res) => {
   try {
     const rawId = req.params.traineeId || '';
     const cleanId = String(rawId).trim();

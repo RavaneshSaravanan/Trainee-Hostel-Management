@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useStore } from '../store.jsx';
 import { ATT_CODES, ATT_LABELS, SHIFTS, SHIFT_OPTIONS } from '../data/constants.js';
+import { ATTENDANCE_SHIFT_FILTERS, buildDailyAttendanceSplit } from '../utils/attendanceSplit.js';
 
 const getShiftLabel = (s) => (s === 'WO' ? 'Week Off' : s === 'L' ? 'Leave' : `${s} Shift`);
 import { Avatar, Badge, Card, Icon, Table } from '../components/ui.jsx';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import QrScanner from '../components/QrScanner.jsx';
+import QrSelfServiceCard from '../components/QrSelfServiceCard.jsx';
 import { fmtDate, todayStr } from '../utils/dates.js';
 import { dayCounts } from '../utils/summary.js';
 import { api } from '../utils/api.js';
@@ -951,12 +953,330 @@ function HostelTracker() {
   );
 }
 
-export default function Attendance() {
-  const { route } = useStore();
-  const [tab, setTab] = useState(route.params.tab || 'hostel-tracker');
+function MarkedStatusBadge({ status }) {
+  const s = String(status || '').trim();
+  if (s === 'Present') {
+    return <span className="badge badge-green" style={{ fontWeight: 700 }}>Present</span>;
+  }
+  if (s === 'Week Off') {
+    return (
+      <span className="badge" style={{ background: '#DBEAFE', color: '#1D4ED8', fontWeight: 700 }}>
+        Week Off
+      </span>
+    );
+  }
+  if (s === 'Leave') {
+    return <span className="badge badge-amber" style={{ fontWeight: 700 }}>Leave</span>;
+  }
+  if (s === 'Absent') {
+    return <span className="badge badge-red" style={{ fontWeight: 700 }}>Absent</span>;
+  }
+  return <span className="badge badge-gray">{s || 'Not Marked'}</span>;
+}
+
+/* ---------------- Side-by-Side Marked vs Not Marked Attendance Board ---------------- */
+function DailyAttendanceBoard() {
+  const { db, refreshState, canTraineeSub, navigate } = useStore();
+  const today = todayStr();
+  const [date, setDate] = useState(today);
+  const [hostel, setHostel] = useState('');
+  const [shift, setShift] = useState('');
+  const [q, setQ] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+
+  const canViewProfile = canTraineeSub('all');
+
+  const split = useMemo(
+    () => buildDailyAttendanceSplit(db, { date, hostel, shift, q }),
+    [db, date, hostel, shift, q]
+  );
+
+  const { markedList, notMarkedList, summary } = split;
+  const pct =
+    summary.totalEligibleTrainees > 0
+      ? Math.round((summary.markedCount / summary.totalEligibleTrainees) * 100)
+      : 0;
+
+  const filtersModified = Boolean(hostel || shift || q.trim() || date !== today);
+
+  const handleRefresh = async () => {
+    if (refreshing || !refreshState) return;
+    setRefreshing(true);
+    try {
+      await refreshState();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const resetFilters = () => {
+    setDate(today);
+    setHostel('');
+    setShift('');
+    setQ('');
+  };
+
   return (
     <>
+      {/* Common Filters */}
+      <div className="card" style={{ marginBottom: 16 }}>
+        <div className="card-body" style={{ padding: '14px 18px' }}>
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+            <div style={{ minWidth: 155, flex: '1 1 155px' }}>
+              <label className="field-label">Attendance Date</label>
+              <input
+                className="input"
+                type="date"
+                value={date}
+                max={today}
+                onChange={(e) => setDate(e.target.value || today)}
+              />
+            </div>
+
+            <div style={{ minWidth: 185, flex: '1.2 1 185px' }}>
+              <label className="field-label">Hostel</label>
+              <select className="input" value={hostel} onChange={(e) => setHostel(e.target.value)}>
+                <option value="">All Hostels</option>
+                {(db.hostels || []).map((h) => (
+                  <option key={h.id || h.name} value={h.name}>
+                    {h.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ minWidth: 155, flex: '1 1 155px' }}>
+              <label className="field-label">Shift</label>
+              <select className="input" value={shift} onChange={(e) => setShift(e.target.value)}>
+                <option value="">All Shifts</option>
+                {ATTENDANCE_SHIFT_FILTERS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ minWidth: 210, flex: '1.4 1 210px' }}>
+              <label className="field-label">Search Trainee</label>
+              <input
+                className="input"
+                type="search"
+                placeholder="Search by Trainee ID or Name…"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              {filtersModified && (
+                <button type="button" className="btn btn-ghost" onClick={resetFilters} style={{ height: 39 }}>
+                  <Icon name="x" size={14} /> Reset
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={handleRefresh}
+                disabled={refreshing}
+                style={{ height: 39 }}
+                title="Refresh latest QR attendance submissions"
+              >
+                {refreshing ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Summary Counts */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+          gap: 14,
+          marginBottom: 16,
+        }}
+      >
+        <div className="card kpi-card" style={{ borderLeft: '4px solid var(--purple-600, #6D28D9)' }}>
+          <div className="kpi-label">Total Eligible Trainees</div>
+          <div className="kpi-value" style={{ color: 'var(--purple-800, #4C1D95)' }}>
+            {summary.totalEligibleTrainees}
+          </div>
+          <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+            {hostel || 'All Hostels'} · {fmtDate(date)}
+          </div>
+        </div>
+
+        <div className="card kpi-card" style={{ borderLeft: '4px solid #16A34A' }}>
+          <div className="kpi-label" style={{ color: '#15803D' }}>Attendance Marked</div>
+          <div className="kpi-value" style={{ color: '#16A34A' }}>
+            {summary.markedCount}
+          </div>
+          <div className="muted" style={{ fontSize: 11.5, marginTop: 4 }}>
+            Present: {summary.presentCount} · Week Off: {summary.weekOffCount} · Leave: {summary.leaveCount}
+          </div>
+        </div>
+
+        <div className="card kpi-card" style={{ borderLeft: '4px solid #EA580C' }}>
+          <div className="kpi-label" style={{ color: '#C2410C' }}>Attendance Not Marked</div>
+          <div className="kpi-value" style={{ color: '#EA580C' }}>
+            {summary.notMarkedCount}
+          </div>
+          <div style={{ background: '#E2E8F0', borderRadius: 4, height: 6, marginTop: 8, overflow: 'hidden' }}>
+            <div
+              style={{
+                background: pct === 100 ? '#16A34A' : '#7C3AED',
+                height: '100%',
+                width: `${pct}%`,
+                transition: 'width 0.3s ease',
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Two Side-by-Side Lists (2 Columns on Desktop, Stacked on Mobile) */}
+      <div className="grid-2" style={{ alignItems: 'start' }}>
+        {/* LEFT SIDE: Attendance Marked */}
+        <Card
+          title="Attendance Marked"
+          sub={`Submitted attendance for ${fmtDate(date)}`}
+          action={
+            <span
+              className="chip"
+              style={{ background: '#DCFCE7', color: '#15803D', fontWeight: 800 }}
+            >
+              {markedList.length} Marked
+            </span>
+          }
+          noPad
+        >
+          <div className="table-wrap" style={{ maxHeight: 520, overflowY: 'auto' }}>
+            {markedList.length === 0 ? (
+              <div className="empty-state">
+                No attendance submissions found for {fmtDate(date)} with the selected filters.
+              </div>
+            ) : (
+              <table className="tbl">
+                <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
+                  <tr>
+                    <th>Trainee ID</th>
+                    <th>Trainee Name</th>
+                    <th>Hostel Name</th>
+                    <th>Room Number</th>
+                    <th>Selected Shift</th>
+                    <th>Attendance Status</th>
+                    <th>Submission Time</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {markedList.map((rec) => (
+                    <tr key={rec.key}>
+                      <td>
+                        {canViewProfile && rec.traineeId && rec.traineeId !== '—' ? (
+                          <a className="link" onClick={() => navigate('trainee-profile', { id: rec.traineeId })}>
+                            {rec.traineeId}
+                          </a>
+                        ) : (
+                          <strong>{rec.traineeId}</strong>
+                        )}
+                      </td>
+                      <td>{rec.traineeName}</td>
+                      <td>{rec.hostelName}</td>
+                      <td>{rec.roomNo}</td>
+                      <td><strong>{rec.shiftLabel}</strong></td>
+                      <td><MarkedStatusBadge status={rec.attendanceStatus} /></td>
+                      <td className="muted" style={{ whiteSpace: 'nowrap' }}>{rec.submissionTime}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </Card>
+
+        {/* RIGHT SIDE: Attendance Not Marked */}
+        <Card
+          title="Attendance Not Marked"
+          sub={`Eligible trainees pending submission on ${fmtDate(date)}`}
+          action={
+            <span
+              className="chip"
+              style={{
+                background: notMarkedList.length === 0 ? '#DCFCE7' : '#FFEDD5',
+                color: notMarkedList.length === 0 ? '#15803D' : '#C2410C',
+                fontWeight: 800,
+              }}
+            >
+              {notMarkedList.length} Not Marked
+            </span>
+          }
+          noPad
+        >
+          <div className="table-wrap" style={{ maxHeight: 520, overflowY: 'auto' }}>
+            {notMarkedList.length === 0 ? (
+              <div className="empty-state" style={{ color: summary.markedCount > 0 ? '#16A34A' : undefined, fontWeight: summary.markedCount > 0 ? 600 : undefined }}>
+                {summary.totalEligibleTrainees === 0
+                  ? 'No eligible trainees match the selected filters.'
+                  : 'All matching eligible trainees have marked attendance for this date.'}
+              </div>
+            ) : (
+              <table className="tbl">
+                <thead style={{ position: 'sticky', top: 0, background: '#fff', zIndex: 2 }}>
+                  <tr>
+                    <th>Trainee ID</th>
+                    <th>Trainee Name</th>
+                    <th>Hostel Name</th>
+                    <th>Room Number</th>
+                    <th>Assigned Shift</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {notMarkedList.map((rec) => (
+                    <tr key={rec.key}>
+                      <td>
+                        {canViewProfile && rec.traineeId && rec.traineeId !== '—' ? (
+                          <a className="link" onClick={() => navigate('trainee-profile', { id: rec.traineeId })}>
+                            {rec.traineeId}
+                          </a>
+                        ) : (
+                          <strong>{rec.traineeId}</strong>
+                        )}
+                      </td>
+                      <td>{rec.traineeName}</td>
+                      <td>{rec.hostelName}</td>
+                      <td>{rec.roomNo}</td>
+                      <td className="muted">{rec.assignedShift}</td>
+                      <td><MarkedStatusBadge status={rec.status} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </Card>
+      </div>
+    </>
+  );
+}
+
+export default function Attendance() {
+  const { route } = useStore();
+  const [tab, setTab] = useState(route.params.tab || 'live');
+  return (
+    <>
+      <QrSelfServiceCard
+        title="Trainee Daily Attendance QR Code"
+        description="Display or print this QR code at the hostel entrance. Trainees scan with their mobile camera, confirm their Trainee ID & Name, and select one of the 7 shifts."
+        hashRoute="#/qr/attendance"
+        filename="hostel-attendance-qr.png"
+      />
       <div className="tabbar">
+        <button className={`tab ${tab === 'live' ? 'active' : ''}`} onClick={() => setTab('live')}>
+          <Icon name="users" size={15} /> Marked vs Not Marked Lists
+        </button>
         <button className={`tab ${tab === 'hostel-tracker' ? 'active' : ''}`} onClick={() => setTab('hostel-tracker')}>
           <Icon name="building" size={15} /> Hostel Daily Scan Tracker
         </button>
@@ -968,7 +1288,15 @@ export default function Attendance() {
         </button>
       </div>
       <ErrorBoundary fallbackTitle="Attendance Tab View Error">
-        {tab === 'hostel-tracker' ? <HostelTracker /> : tab === 'scan' ? <Scan /> : <Summary />}
+        {tab === 'live' ? (
+          <DailyAttendanceBoard />
+        ) : tab === 'hostel-tracker' ? (
+          <HostelTracker />
+        ) : tab === 'scan' ? (
+          <Scan />
+        ) : (
+          <Summary />
+        )}
       </ErrorBoundary>
     </>
   );

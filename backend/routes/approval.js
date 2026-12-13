@@ -1,5 +1,5 @@
 import express from 'express';
-import { auth, requireSuper } from '../middleware/auth.js';
+import { auth, requireSuper, requireTraineePermission } from '../middleware/auth.js';
 import { Config } from '../models/Config.js';
 import { User } from '../models/User.js';
 import { Trainee } from '../models/Trainee.js';
@@ -143,7 +143,7 @@ router.post('/approval/config', auth, requireSuper, async (req, res) => {
 });
 
 // ---------------- 3. Get Trainees Pending Approval / Reviews (Authorized Approvers) ----------------
-router.get(['/approval/pending', '/reviews', '/approval/reviews'], auth, async (req, res) => {
+router.get(['/approval/pending', '/reviews', '/approval/reviews'], auth, requireTraineePermission('pending'), async (req, res) => {
   try {
     const authorized = await isAuthorizedApprover(req.user.id);
     if (!authorized) {
@@ -171,7 +171,7 @@ router.get(['/approval/pending', '/reviews', '/approval/reviews'], auth, async (
 });
 
 // ---------------- 4. Review Trainee Details by ID (Authorized Approvers) ----------------
-router.get(['/approval/review/:traineeId', '/reviews/:traineeId', '/approval/reviews/:traineeId'], auth, async (req, res) => {
+router.get(['/approval/review/:traineeId', '/reviews/:traineeId', '/approval/reviews/:traineeId'], auth, requireTraineePermission('pending'), async (req, res) => {
   try {
     const authorized = await isAuthorizedApprover(req.user.id);
     if (!authorized) {
@@ -198,7 +198,7 @@ router.get(['/approval/review/:traineeId', '/reviews/:traineeId', '/approval/rev
 });
 
 // ---------------- 5. Execute Approval or Rejection Decision ----------------
-router.post('/approval/decision', auth, async (req, res) => {
+router.post('/approval/decision', auth, requireTraineePermission('pending'), async (req, res) => {
   try {
     const authorized = await isAuthorizedApprover(req.user.id);
     if (!authorized) {
@@ -662,11 +662,11 @@ async function handleIdCardEmailDelivery(req, res) {
     return res.status(500).json({ error: err.message });
   }
 }
-router.post('/trainees/:traineeId/send-id-card', auth, handleIdCardEmailDelivery);
-router.post('/trainees/:traineeId/email-id-card', auth, handleIdCardEmailDelivery);
+router.post('/trainees/:traineeId/send-id-card', auth, requireTraineePermission('all', 'pending'), handleIdCardEmailDelivery);
+router.post('/trainees/:traineeId/email-id-card', auth, requireTraineePermission('all', 'pending'), handleIdCardEmailDelivery);
 
 // ---------------- 10b. Manual / Retry Approval / Rejection Decision Email ----------------
-router.post('/trainees/:traineeId/send-approval-email', auth, async (req, res) => {
+router.post('/trainees/:traineeId/send-approval-email', auth, requireTraineePermission('pending', 'all'), async (req, res) => {
   try {
     const rawId = req.params.traineeId || '';
     const cleanId = String(rawId).trim().toUpperCase();
@@ -765,11 +765,11 @@ async function handleRoomAllocation(req, res) {
     });
   }
 }
-router.post('/trainees/:traineeId/allocate-room', auth, handleRoomAllocation);
-router.post('/approval/allocate-room', auth, handleRoomAllocation);
+router.post('/trainees/:traineeId/allocate-room', auth, requireTraineePermission('rooms'), handleRoomAllocation);
+router.post('/approval/allocate-room', auth, requireTraineePermission('rooms'), handleRoomAllocation);
 
 // ---------------- 12b. Dynamic Room Occupancy Dashboard Endpoint ----------------
-router.get('/hostels/occupancy', auth, async (req, res) => {
+router.get('/hostels/occupancy', auth, requireTraineePermission('rooms'), async (req, res) => {
   try {
     const { hostel, room, status } = req.query || {};
     const occupancyData = await getAllRoomsOccupancy({ hostel, room, status });

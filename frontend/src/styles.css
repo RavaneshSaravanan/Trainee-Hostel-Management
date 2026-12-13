@@ -605,6 +605,73 @@ body { font-family: var(--font-body); }
 .inline-form { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .inline-form .input { flex: 1; min-width: 150px; max-width: 280px; }
 .perm-checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.perm-nested-box {
+  grid-column: 1 / -1;
+  background: var(--purple-50, #FAF7FF);
+  border: 1.5px solid var(--purple-200, #DDD6FE);
+  border-radius: var(--radius-md, 12px);
+  padding: 10px 14px;
+}
+.perm-parent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.perm-child-tree {
+  margin-top: 10px;
+  margin-left: 8px;
+  padding-left: 14px;
+  border-left: 2px dashed var(--purple-300, #C4B5FD);
+}
+.perm-child-tree.disabled-parent {
+  border-left-color: var(--gray-300, #CBD5E1);
+  opacity: 0.78;
+}
+.perm-parent-hint {
+  font-size: 12px;
+  color: var(--gray-600, #475569);
+  margin-bottom: 8px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+}
+.perm-child-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+.perm-child-row {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+.perm-tree-branch {
+  font-family: monospace;
+  font-size: 12px;
+  color: var(--purple-500, #7C3AED);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.perm-state-pill {
+  font-size: 10.5px;
+  font-weight: 800;
+  padding: 2px 7px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+.perm-state-pill.on {
+  background: #DCFCE7;
+  color: #15803D;
+}
+.perm-state-pill.off {
+  background: #F1F5F9;
+  color: #64748B;
+}
 .color-input { height: 42px; padding: 3px; cursor: pointer; }
 .preset-row { display: flex; flex-wrap: wrap; gap: 8px; }
 .preset { display: flex; align-items: center; gap: 6px; border: 1.5px solid var(--gray-300); background: #fff; border-radius: 999px; padding: 6px 12px 6px 7px; font-size: 12.5px; font-weight: 700; color: var(--gray-700); }

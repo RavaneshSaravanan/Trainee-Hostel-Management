@@ -15,22 +15,37 @@ export function navItems(config, can) {
 }
 
 export default function Layout({ children }) {
-  const { session, route, navigate, logout, getTrainee, db, config, can, roleName, syncError, setSyncError } = useStore();
+  const { session, route, navigate, logout, getTrainee, db, config, can, canTraineeSub, notify, roleName, syncError, setSyncError } = useStore();
   const NAV = navItems(config, can);
   const isApprover = (config?.approvalConfig?.approvers || []).some((a) => a.userId === session?.id);
   const isApprovalEnabled = config?.approvalConfig?.enabled !== false;
-  const pendingApprovalsCount = isApprovalEnabled && isApprover ? db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length : 0;
-  const pendingDetails = db.trainees.filter((t) => t.hostelStatus !== 'INACTIVE' && t.employmentStatus === 'ACTIVE' && !isComplete(t, config.customFields)).length;
+  const pendingApprovalsCount =
+    canTraineeSub('pending') && isApprovalEnabled && isApprover
+      ? db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length
+      : 0;
+  const pendingDetails =
+    canTraineeSub('incomplete') || canTraineeSub('all')
+      ? db.trainees.filter((t) => t.hostelStatus !== 'INACTIVE' && t.employmentStatus === 'ACTIVE' && !isComplete(t, config.customFields)).length
+      : 0;
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
 
-  const activeId = route.view === 'trainee-profile' ? 'trainees' : route.view;
-  const title = route.view === 'trainee-profile' ? 'Trainee Profile' : (NAV.find((n) => n.id === activeId) || {}).label;
+  const activeId = route.view === 'trainee-profile' || route.view === 'review' ? 'trainees' : route.view;
+  const title =
+    route.view === 'trainee-profile'
+      ? 'Trainee Profile'
+      : route.view === 'review'
+      ? 'Trainee Review'
+      : (NAV.find((n) => n.id === activeId) || {}).label || 'Access Restricted';
 
   // Primary search = Trainee ID. Exact ID (or single match) opens the profile directly.
   const search = () => {
     const query = q.trim();
     if (!query) return;
+    if (!canTraineeSub('all')) {
+      notify('Access denied: Your role does not have All Trainees permission.');
+      return;
+    }
     const exact = getTrainee(query.toUpperCase()) || getTrainee(query);
     if (exact) { navigate('trainee-profile', { id: exact.traineeId }); setQ(''); return; }
     const lc = query.toLowerCase();
@@ -38,11 +53,17 @@ export default function Layout({ children }) {
       [t.traineeId, t.hostelId, t.name, t.mobile, t.hostel, t.roomNo].some((v) => String(v || '').toLowerCase().includes(lc))
     );
     if (matches.length === 1) navigate('trainee-profile', { id: matches[0].traineeId });
-    else navigate('trainees', { q: query });
+    else navigate('trainees', { tab: 'all', q: query });
     setQ('');
   };
 
-  const go = (id) => { navigate(id); setOpen(false); };
+  const go = (id) => {
+    if (window.location.hash && window.location.hash.startsWith('#/')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    navigate(id);
+    setOpen(false);
+  };
 
   return (
     <div className="shell">

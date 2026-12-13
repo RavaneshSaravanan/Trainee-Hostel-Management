@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useStore } from '../store.jsx';
 import { Card, Icon, Table } from '../components/ui.jsx';
-import { PAGES } from '../data/defaults.js';
+import { PAGES, TRAINEE_SUB_PERMISSIONS, hasTraineeSubPermission } from '../data/defaults.js';
 import { EmailVerificationControl } from './Console.jsx';
 
 export default function Settings() {
@@ -55,8 +55,21 @@ export default function Settings() {
             <div key={r.id}>
               <div className="perm-title">{r.name}</div>
               <ul className="perm-list">
-                {(r.id === 'superadmin' ? ['Everything', 'Login members, roles, theme, pages, fields, hostels'] : r.pages.map(label)).map((x) => <li key={x}>{x}</li>)}
-                {r.id !== 'superadmin' && !r.pages.includes('reports') && <li className="muted">No access to Reports</li>}
+                {r.id === 'superadmin'
+                  ? ['Everything', 'Login members, roles, theme, pages, fields, hostels'].map((x) => <li key={x}>{x}</li>)
+                  : (r.pages || []).map((pid) => {
+                      if (pid === 'trainees') {
+                        const subNames = TRAINEE_SUB_PERMISSIONS.filter((s) => hasTraineeSubPermission(r, s.key)).map((s) => s.label);
+                        return (
+                          <li key={pid}>
+                            {label(pid)}
+                            {subNames.length > 0 ? ` (${subNames.join(', ')})` : ' (No trainee sub-pages enabled)'}
+                          </li>
+                        );
+                      }
+                      return <li key={pid}>{label(pid)}</li>;
+                    })}
+                {r.id !== 'superadmin' && !(r.pages || []).includes('reports') && <li className="muted">No access to Reports</li>}
               </ul>
             </div>
           ))}

@@ -1,6 +1,6 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import { auth, requireSuper } from '../middleware/auth.js';
+import { auth, requireSuper, requireTraineePermission } from '../middleware/auth.js';
 import { isDbConnectivityError } from '../config/db.js';
 import { Hostel } from '../models/Hostel.js';
 import { Trainee } from '../models/Trainee.js';
@@ -15,7 +15,7 @@ import { Config } from '../models/Config.js';
 import { Role } from '../models/Role.js';
 import { User } from '../models/User.js';
 import { getRev, bumpRev } from '../models/Meta.js';
-import { DEFAULT_CONFIG, DEFAULT_ROLES, SUPER_ROLE, withDefaults } from '../defaults.js';
+import { DEFAULT_CONFIG, DEFAULT_ROLES, SUPER_ROLE, withDefaults, normalizeRole } from '../defaults.js';
 import { addThreeCalendarMonths, classifyTrainee } from '../utils/validity.js';
 import { fmtDate } from '../utils/dates.js';
 import { sendTraineeWelcomeEmail, sendTraineeIdCardEmail } from '../services/emailService.js';
@@ -154,6 +154,7 @@ export async function buildStateForUser(user) {
   } else if (!roles.some((r) => r.id === SUPER_ROLE)) {
     roles = [DEFAULT_ROLES[0], ...roles];
   }
+  roles = roles.map(normalizeRole);
 
   const isSuper = user && user.roleId === SUPER_ROLE;
   let users = [];
@@ -247,7 +248,7 @@ router.get('/state', auth, async (req, res) => {
 });
 
 // GET /api/trainees/export (auth: downloads all genuine MongoDB trainee records)
-router.get('/trainees/export', auth, async (req, res) => {
+router.get('/trainees/export', auth, requireTraineePermission('all'), async (req, res) => {
   try {
     const trainees = await Trainee.find({}).sort({ createdAt: -1 }).lean();
 
@@ -697,7 +698,8 @@ router.put('/state', auth, async (req, res) => {
       const roleOps = [];
       for (const r of roleList) {
         if (!r || !r.id) continue;
-        const data = sanitizeForSet(r);
+        const normalizedRole = normalizeRole(r);
+        const data = sanitizeForSet(normalizedRole);
         if (!recordMatchesExisting(byRole.get(r.id), data)) {
           roleOps.push({
             updateOne: {
@@ -725,6 +727,7 @@ router.put('/state', auth, async (req, res) => {
       let outRoles = existingRoleDocs || [];
       if (!outRoles || outRoles.length === 0) outRoles = DEFAULT_ROLES;
       else if (!outRoles.some((r) => r.id === SUPER_ROLE)) outRoles = [DEFAULT_ROLES[0], ...outRoles];
+      outRoles = outRoles.map(normalizeRole);
 
       let users = [];
       if (isSuper) {

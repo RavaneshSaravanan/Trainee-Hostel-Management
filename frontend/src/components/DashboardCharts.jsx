@@ -508,3 +508,290 @@ export function OccupancyRadialGauge({ occupied = 0, capacity = 0 }) {
     </div>
   );
 }
+
+// ---------------- Shared Interactive Two-Segment Donut Chart ----------------
+function DemographicDonutChart({
+  segments = [],
+  centerLabel = 'TRAINEES',
+  emptyText = 'No trainee data available.',
+  unspecifiedCount = 0,
+  unspecifiedLabel = 'Unspecified',
+}) {
+  const [hoveredKey, setHoveredKey] = useState(null);
+  const [tooltipPos, setTooltipPos] = useState({ x: 95, y: 20 });
+
+  const safeSegments = segments.map((seg) => ({
+    ...seg,
+    value: Math.max(0, Number(seg.value) || 0),
+  }));
+  const total = safeSegments.reduce((sum, seg) => sum + seg.value, 0);
+
+  if (total === 0) {
+    return (
+      <div className="empty-state">
+        {emptyText}
+        {unspecifiedCount > 0 ? ` (${unspecifiedCount} ${unspecifiedLabel.toLowerCase()})` : ''}
+      </div>
+    );
+  }
+
+  const r = 60;
+  const cx = 95;
+  const cy = 95;
+  const strokeW = 26;
+  const circum = 2 * Math.PI * r;
+
+  const formatPct = (val) => {
+    if (total <= 0) return '0%';
+    const raw = (val / total) * 100;
+    return `${raw.toFixed(1).replace(/\.0$/, '')}%`;
+  };
+
+  let runningOffset = 0;
+  const arcs = safeSegments.map((seg) => {
+    const frac = seg.value / total;
+    const len = frac * circum;
+    const offset = runningOffset;
+    runningOffset += len;
+    return {
+      ...seg,
+      len,
+      offset,
+      pctText: formatPct(seg.value),
+    };
+  });
+
+  const activeSeg = arcs.find((a) => a.key === hoveredKey) || null;
+
+  const handleMouseMove = (e, key) => {
+    setHoveredKey(key);
+    const rect = e.currentTarget.ownerSVGElement?.getBoundingClientRect();
+    if (rect) {
+      setTooltipPos({
+        x: Math.max(24, Math.min(rect.width - 24, e.clientX - rect.left)),
+        y: Math.max(12, e.clientY - rect.top - 14),
+      });
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-around',
+          gap: 16,
+          flexWrap: 'wrap',
+        }}
+      >
+        {/* Interactive SVG Donut with Hover Tooltip */}
+        <div style={{ position: 'relative', width: 190, height: 190, flexShrink: 0 }}>
+          <svg
+            width="190"
+            height="190"
+            viewBox="0 0 190 190"
+            style={{ display: 'block', overflow: 'visible' }}
+            role="img"
+            aria-label={`${centerLabel} distribution chart`}
+          >
+            <circle cx={cx} cy={cy} r={r} fill="none" stroke="#F1F5F9" strokeWidth={strokeW} />
+
+            {arcs.map((seg) => {
+              if (seg.value <= 0) return null;
+              const isHovered = hoveredKey === seg.key;
+              const isDimmed = hoveredKey !== null && !isHovered;
+              return (
+                <circle
+                  key={seg.key}
+                  cx={cx}
+                  cy={cy}
+                  r={r}
+                  fill="none"
+                  stroke={seg.color}
+                  strokeWidth={isHovered ? strokeW + 5 : strokeW}
+                  strokeDasharray={`${seg.len} ${circum}`}
+                  strokeDashoffset={-seg.offset}
+                  transform={`rotate(-90 ${cx} ${cy})`}
+                  style={{
+                    cursor: 'pointer',
+                    opacity: isDimmed ? 0.42 : 1,
+                    transition: 'stroke-width .18s ease, opacity .18s ease',
+                  }}
+                  onMouseEnter={(e) => handleMouseMove(e, seg.key)}
+                  onMouseMove={(e) => handleMouseMove(e, seg.key)}
+                  onMouseLeave={() => setHoveredKey(null)}
+                  onClick={() => {
+                    setTooltipPos({ x: cx, y: 26 });
+                    setHoveredKey((prev) => (prev === seg.key ? null : seg.key));
+                  }}
+                >
+                  <title>{`${seg.label}: ${seg.value} (${seg.pctText})`}</title>
+                </circle>
+              );
+            })}
+
+            {/* Center Summary (updates dynamically when hovering a slice) */}
+            <text
+              x={cx}
+              y={cy - 4}
+              textAnchor="middle"
+              fontSize={activeSeg ? '18' : '20'}
+              fontWeight="800"
+              fill={activeSeg ? activeSeg.color : THEME.purple900}
+            >
+              {activeSeg ? activeSeg.pctText : total}
+            </text>
+            <text
+              x={cx}
+              y={cy + 14}
+              textAnchor="middle"
+              fontSize="10"
+              fontWeight="700"
+              fill={THEME.gray600}
+            >
+              {activeSeg ? `${activeSeg.label.toUpperCase()} (${activeSeg.value})` : centerLabel}
+            </text>
+          </svg>
+
+          {/* Floating Tooltip on Hover */}
+          {activeSeg && (
+            <div
+              style={{
+                position: 'absolute',
+                left: tooltipPos.x,
+                top: tooltipPos.y,
+                transform: 'translate(-50%, -100%)',
+                background: '#1E1B4B',
+                color: '#FFFFFF',
+                padding: '6px 10px',
+                borderRadius: 8,
+                fontSize: 12,
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+                pointerEvents: 'none',
+                boxShadow: '0 6px 18px rgba(15, 23, 42, 0.22)',
+                zIndex: 10,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+              }}
+            >
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: activeSeg.color,
+                  display: 'inline-block',
+                }}
+              />
+              <span>
+                {activeSeg.label}: <strong>{activeSeg.value}</strong> ({activeSeg.pctText})
+              </span>
+            </div>
+          )}
+        </div>
+
+        {/* Interactive Legend */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 170, flex: '1 1 170px', maxWidth: 260 }}>
+          {arcs.map((seg) => {
+            const isHovered = hoveredKey === seg.key;
+            return (
+              <div
+                key={seg.key}
+                onMouseEnter={() => {
+                  setHoveredKey(seg.key);
+                  setTooltipPos({ x: cx, y: 26 });
+                }}
+                onMouseLeave={() => setHoveredKey(null)}
+                onClick={() => {
+                  setTooltipPos({ x: cx, y: 26 });
+                  setHoveredKey((prev) => (prev === seg.key ? null : seg.key));
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  padding: '8px 11px',
+                  borderRadius: 10,
+                  border: `1.5px solid ${isHovered ? seg.color : '#E2E8F0'}`,
+                  background: isHovered ? '#F8FAFC' : '#FFFFFF',
+                  cursor: 'pointer',
+                  transition: 'border-color .15s ease, background .15s ease',
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span
+                    style={{
+                      width: 12,
+                      height: 12,
+                      borderRadius: 3,
+                      background: seg.color,
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span style={{ fontWeight: 700, color: '#1E293B' }}>{seg.label}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontVariantNumeric: 'tabular-nums' }}>
+                  <strong style={{ color: seg.color }}>{seg.value}</strong>
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: THEME.gray600,
+                      background: '#F1F5F9',
+                      padding: '2px 7px',
+                      borderRadius: 999,
+                    }}
+                  >
+                    {seg.pctText}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+          {unspecifiedCount > 0 && (
+            <div style={{ fontSize: 11.5, color: THEME.gray600, paddingLeft: 4 }}>
+              Note: {unspecifiedCount} record{unspecifiedCount === 1 ? ' has' : 's have'} {unspecifiedLabel.toLowerCase()}.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- Chart 10: Boys vs Girls Distribution (Donut Chart) ----------------
+export function BoysVsGirlsDonutChart({ boys = 0, girls = 0, unspecified = 0 }) {
+  return (
+    <DemographicDonutChart
+      centerLabel="BY GENDER"
+      emptyText="No gender data recorded yet."
+      unspecifiedCount={unspecified}
+      unspecifiedLabel="unspecified gender"
+      segments={[
+        { key: 'BOYS', label: 'Boys', value: boys, color: '#2563EB' },
+        { key: 'GIRLS', label: 'Girls', value: girls, color: '#DB2777' },
+      ]}
+    />
+  );
+}
+
+// ---------------- Chart 11: Veg vs Non-Veg Distribution (Donut Chart) ----------------
+export function VegVsNonVegDonutChart({ veg = 0, nonVeg = 0, unspecified = 0 }) {
+  return (
+    <DemographicDonutChart
+      centerLabel="FOOD PREF"
+      emptyText="No food preference data recorded yet."
+      unspecifiedCount={unspecified}
+      unspecifiedLabel="unspecified food preference"
+      segments={[
+        { key: 'VEG', label: 'Veg', value: veg, color: '#16A34A' },
+        { key: 'NON_VEG', label: 'Non-Veg', value: nonVeg, color: '#EA580C' },
+      ]}
+    />
+  );
+}

@@ -9,6 +9,7 @@ let connectingStartedAt = 0;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 let lastReconnectAt = 0;
+let lastOnDemandAttemptAt = 0;
 let isClosing = false;
 let lastDbError = '';
 
@@ -130,6 +131,49 @@ export function getActiveConnectPromise() {
   return connectingPromise;
 }
 
+export async function ensureDbConnected(waitMs = 10000) {
+  if (isClosing) return false;
+  if (mongoose.connection.readyState === 1) {
+    return true;
+  }
+
+  // If a connection attempt is already running, wait for it
+  if (connectingPromise) {
+    try {
+      await Promise.race([
+        connectingPromise,
+        sleep(waitMs),
+      ]);
+    } catch {
+      // handled via readyState check below
+    }
+    return mongoose.connection.readyState === 1;
+  }
+
+  // Rate-limit live request reconnect triggers to prevent rapid hammering when Atlas is truly down
+  if (Date.now() - lastOnDemandAttemptAt < 2500) {
+    return mongoose.connection.readyState === 1;
+  }
+
+  clearReconnectTimer();
+  lastOnDemandAttemptAt = Date.now();
+
+  try {
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.disconnect().catch(() => {});
+    }
+    await Promise.race([
+      connectDB({ maxAttempts: 1, skipMemoryFallback: true }),
+      sleep(waitMs),
+    ]);
+  } catch (err) {
+    lastDbError = err?.message || 'Reconnect attempt failed';
+    scheduleReconnect();
+  }
+
+  return mongoose.connection.readyState === 1;
+}
+
 export function resetIfWedged(maxStuckMs = 35000) {
   if (
     mongoose.connection.readyState === 2 &&
@@ -144,6 +188,7 @@ export function resetIfWedged(maxStuckMs = 35000) {
 mongoose.connection.on('connected', () => {
   clearReconnectTimer();
   reconnectAttempts = 0;
+  lastOnDemandAttemptAt = 0;
   lastDbError = '';
   console.log('[Database] MongoDB connected successfully.');
 });
@@ -164,6 +209,7 @@ mongoose.connection.on('reconnecting', () => {
 mongoose.connection.on('reconnected', () => {
   clearReconnectTimer();
   reconnectAttempts = 0;
+  lastOnDemandAttemptAt = 0;
   lastDbError = '';
   console.log('[Database] MongoDB connection restored successfully.');
 });
@@ -231,8 +277,8 @@ export async function connectDB({ maxAttempts = MAX_STARTUP_ATTEMPTS, skipMemory
 
   const options = {
     dbName: 'trainee-hostel',
-    serverSelectionTimeoutMS: isAtlas ? 20000 : 3000,
-    connectTimeoutMS: isAtlas ? 15000 : 3000,
+    serverSelectionTimeoutMS: isAtlas ? 10000 : 3000,
+    connectTimeoutMS: isAtlas ? 10000 : 3000,
     socketTimeoutMS: 45000,
     heartbeatFrequencyMS: 10000,
     waitQueueTimeoutMS: 10000,

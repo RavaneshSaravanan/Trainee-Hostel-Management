@@ -2,7 +2,13 @@ import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import { User } from '../models/User.js';
 import { Role } from '../models/Role.js';
-import { SUPER_ROLE, DEFAULT_ROLES } from '../defaults.js';
+import {
+  SUPER_ROLE,
+  DEFAULT_ROLES,
+  normalizeRole,
+  hasTraineesParent,
+  hasTraineeSubPermission,
+} from '../defaults.js';
 import { getJwtSecret } from '../config/jwt.js';
 import { isDbConnectivityError } from '../config/db.js';
 
@@ -101,4 +107,91 @@ export async function requireReports(req, res, next) {
     }
     return res.status(500).json({ error: 'Authorization error checking role permissions.' });
   }
+}
+
+export async function loadUserRole(user) {
+  if (!user) return null;
+  let role = await Role.findOne({ id: user.roleId }).maxTimeMS(8000).lean();
+  if (!role) {
+    role = DEFAULT_ROLES.find((r) => r.id === user.roleId) || null;
+  }
+  return role ? normalizeRole(role) : null;
+}
+
+/**
+ * Granular authorization guard for the Trainees parent permission and its four child pages
+ * ('all', 'incomplete', 'pending', 'rooms').
+ */
+export function requireTraineePermission(...allowedSubKeys) {
+  return async (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Please sign in again.' });
+    }
+    if (req.user.roleId === SUPER_ROLE) {
+      return next();
+    }
+
+    try {
+      const role = await loadUserRole(req.user);
+      if (!role || !hasTraineesParent(role)) {
+        return res.status(403).json({
+          error: `Access denied: Your role (${role ? role.name : req.user.roleId}) does not have access to the Trainees module.`,
+          code: 'FORBIDDEN_TRAINEES_PARENT',
+        });
+      }
+
+      if (allowedSubKeys.length > 0 && !allowedSubKeys.some((k) => hasTraineeSubPermission(role, k))) {
+        return res.status(403).json({
+          error: `Access denied: Your role (${role.name}) does not have permission for this Trainee section.`,
+          code: 'FORBIDDEN_TRAINEE_SUBPAGE',
+        });
+      }
+
+      return next();
+    } catch (err) {
+      if (isDbConnectivityError(err)) {
+        return res.status(503).json({
+          error: 'Database service is temporarily unavailable while checking permissions.',
+          code: 'DATABASE_UNAVAILABLE',
+          retryable: true,
+        });
+      }
+      return res.status(500).json({ error: 'Authorization error checking role permissions.' });
+    }
+  };
+}
+
+/**
+ * Authorization guard for standard assignable page permissions (e.g. 'attendance-report').
+ * Super Admin always has full access; all other roles must explicitly include pageId in role.pages.
+ */
+export function requirePagePermission(pageId) {
+  return async (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({ error: 'Please sign in again.' });
+    }
+    if (req.user.roleId === SUPER_ROLE) {
+      return next();
+    }
+
+    try {
+      const role = await loadUserRole(req.user);
+      if (!role || !Array.isArray(role.pages) || !role.pages.includes(pageId)) {
+        return res.status(403).json({
+          error: `Access denied: Your role (${role ? role.name : req.user.roleId}) is not authorized to access ${pageId}.`,
+          code: 'FORBIDDEN_PAGE',
+        });
+      }
+      return next();
+    } catch (err) {
+      if (isDbConnectivityError(err)) {
+        return res.status(503).json({
+          error: 'Database service is temporarily unavailable while checking permissions.',
+          code: 'DATABASE_UNAVAILABLE',
+          retryable: true,
+        });
+      }
+      return res.status(500).json({ error: 'Authorization error checking role permissions.' });
+    }
+  };
 }
