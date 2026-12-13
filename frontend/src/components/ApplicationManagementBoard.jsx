@@ -272,7 +272,6 @@ export default function ApplicationManagementBoard({
         description={qrDescription}
         appRoute={appRoute}
         filename={qrFilename}
-        allowRegenerate
       />
 
       {/* Search & Filters Bar */}

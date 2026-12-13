@@ -10,13 +10,11 @@ export default function QrSelfServiceCard({
   appRoute = '',
   hashRoute = '',
   filename = 'qr-code.png',
-  allowRegenerate = false,
 }) {
   const { notify, config } = useStore();
   const qrBoxRef = useRef(null);
   const modalQrRef = useRef(null);
   const [viewing, setViewing] = useState(false);
-  const [regenVersion, setRegenVersion] = useState(0);
 
   const base = getFrontendBaseUrl(config?.frontendUrl);
   const url = appRoute
@@ -88,11 +86,6 @@ export default function QrSelfServiceCard({
     }
   };
 
-  const handleRegenerate = () => {
-    setRegenVersion((v) => v + 1);
-    notify('QR code regenerated (application URL remains unchanged).');
-  };
-
   return (
     <>
       <div className="card reg-qr-card no-print" style={{ marginBottom: 16 }}>
@@ -105,7 +98,7 @@ export default function QrSelfServiceCard({
             title="Click to enlarge QR Code"
           >
             <QRCodeCanvas
-              key={`inline-${regenVersion}-${url}`}
+              key={`inline-${url}`}
               value={url}
               size={132}
               fgColor="#1F2430"
@@ -134,11 +127,6 @@ export default function QrSelfServiceCard({
               <button type="button" className="btn btn-ghost btn-sm" onClick={handleCopy}>
                 <Icon name="copy" size={14} /> Copy URL
               </button>
-              {allowRegenerate && (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={handleRegenerate}>
-                  <Icon name="qr" size={14} /> Regenerate QR
-                </button>
-              )}
             </div>
           </div>
         </div>
@@ -161,7 +149,7 @@ export default function QrSelfServiceCard({
         >
           <div style={{ textAlign: 'center', padding: '8px 0' }} ref={modalQrRef}>
             <QRCodeCanvas
-              key={`modal-${regenVersion}-${url}`}
+              key={`modal-${url}`}
               value={url}
               size={240}
               fgColor="#1F2430"
