@@ -6,6 +6,7 @@ import { Badge, Card, Icon, Table } from '../components/ui.jsx';
 import { addDays, fmtDate, monthOptions, todayStr } from '../utils/dates.js';
 import { computeSummary, dayCounts, occupantsOf } from '../utils/summary.js';
 import { classifyTrainee } from '../utils/validity.js';
+import { getEffectiveApplicationStatus } from '../utils/applicationStatus.js';
 
 const REPORTS = [
   ['hostel-occupancy', 'Hostel-wise Occupancy Summary'],
@@ -14,9 +15,8 @@ const REPORTS = [
   ['occupancy', 'Room Occupancy'],
   ['attendance', 'Attendance Summary'],
   ['daily', 'Daily Attendance Summary'],
-  ['leave', 'Leave Summary'],
   ['outing', 'Outing Summary'],
-  ['tempvacate', 'Temporary Vacate Summary'],
+  ['leave', 'Leave Summary'],
   ['permvacate', 'Permanent Vacate Summary'],
   ['resignation', 'Resignation Summary'],
 ];
@@ -112,18 +112,50 @@ function buildReportLocally(type, db, trainees, from, to, hostelFilter, classifi
     return { headers: ['Date', 'A', 'B', 'C', 'G', '12HRS', 'WO', 'L', 'OUTING', 'Total'], rows };
   }
   if (type === 'leave') {
+    const leaveFromOv = db.outingVacate
+      .filter((o) => {
+        if (!ids.has(o.traineeId) || !['LEAVE', 'TEMPORARY VACATE'].includes(o.type)) return false;
+        const start = o.outDate || o.fromDate || o.applicationDate || o.date || '';
+        const end = o.inDate || o.expectedReturnDate || o.expectedReturn || start;
+        return (!from || end >= from) && (!to || start <= to);
+      })
+      .map((o) => [
+        o.id,
+        o.traineeId,
+        o.traineeName || nameOf(o.traineeId),
+        fmtDate(o.outDate || o.fromDate || o.date),
+        o.inDate ? fmtDate(o.inDate) : o.expectedReturnDate || o.expectedReturn ? fmtDate(o.expectedReturnDate || o.expectedReturn) : '—',
+        o.destination || '—',
+        o.reason || '—',
+        getEffectiveApplicationStatus(o),
+      ]);
+    const legacyLeaves = db.leaves
+      .filter((l) => ids.has(l.traineeId) && (!from || (l.toDate || l.fromDate) >= from) && (!to || l.fromDate <= to))
+      .map((l) => [l.id, l.traineeId, l.traineeName || nameOf(l.traineeId), fmtDate(l.fromDate), fmtDate(l.toDate), '—', l.reason || l.leaveType || '—', l.status || 'APPROVED']);
     return {
-      headers: ['Trainee ID', 'Name', 'Type', 'From', 'To', 'Days'],
-      rows: db.leaves.filter((l) => ids.has(l.traineeId) && l.toDate >= from && l.fromDate <= to)
-        .map((l) => [l.traineeId, nameOf(l.traineeId), l.leaveType, fmtDate(l.fromDate), fmtDate(l.toDate), l.days]),
+      headers: ['App ID', 'Trainee ID', 'Name', 'Start Date', 'Expected Return', 'Destination', 'Reason', 'Status'],
+      rows: [...leaveFromOv, ...legacyLeaves],
     };
   }
-  if (['outing', 'tempvacate', 'permvacate'].includes(type)) {
-    const ty = { outing: 'OUTING', tempvacate: 'TEMPORARY VACATE', permvacate: 'PERMANENT VACATE' }[type];
+  if (type === 'outing' || type === 'permvacate') {
+    const isPv = type === 'permvacate';
+    const ty = isPv ? 'PERMANENT VACATE' : 'OUTING';
     return {
-      headers: ['Trainee ID', 'Name', 'From', 'Expected Return', 'Reason'],
-      rows: db.outingVacate.filter((o) => ids.has(o.traineeId) && o.type === ty && o.fromDate <= to && (o.expectedReturn || (ty === 'PERMANENT VACATE' ? '9999-12-31' : o.fromDate)) >= from)
-        .map((o) => [o.traineeId, nameOf(o.traineeId), fmtDate(o.fromDate), o.expectedReturn ? fmtDate(o.expectedReturn) : '—', o.reason]),
+      headers: isPv
+        ? ['App ID', 'Trainee ID', 'Name', 'Requested Vacate Date', 'Actual Vacate Date', 'Forwarding Address', 'Reason', 'Status']
+        : ['App ID', 'Trainee ID', 'Name', 'Outing Date', 'Expected Return', 'Destination', 'Purpose', 'Status'],
+      rows: db.outingVacate
+        .filter((o) => {
+          if (!ids.has(o.traineeId) || o.type !== ty) return false;
+          const start = o.requestedVacateDate || o.outDate || o.fromDate || o.applicationDate || o.date || '';
+          const end = isPv ? o.actualVacateDate || '9999-12-31' : o.inDate || o.expectedReturnDate || o.expectedReturn || start;
+          return (!to || start <= to) && (!from || end >= from);
+        })
+        .map((o) =>
+          isPv
+            ? [o.id, o.traineeId, o.traineeName || nameOf(o.traineeId), fmtDate(o.requestedVacateDate || o.outDate || o.fromDate), o.actualVacateDate ? fmtDate(o.actualVacateDate) : '—', o.forwardingAddress || o.destination || '—', o.reason || '—', getEffectiveApplicationStatus(o)]
+            : [o.id, o.traineeId, o.traineeName || nameOf(o.traineeId), fmtDate(o.outDate || o.fromDate || o.date), o.inDate ? fmtDate(o.inDate) : o.expectedReturnDate || o.expectedReturn ? fmtDate(o.expectedReturnDate || o.expectedReturn) : '—', o.destination || '—', o.purpose || o.reason || '—', getEffectiveApplicationStatus(o)]
+        ),
     };
   }
   if (type === 'resignation') {

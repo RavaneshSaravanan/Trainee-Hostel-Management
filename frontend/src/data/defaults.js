@@ -7,8 +7,9 @@ export const PAGES = [
   { id: 'trainee-new', label: 'New Trainee', icon: 'userPlus' },
   { id: 'attendance', label: 'Attendance', icon: 'checkSquare' },
   { id: 'attendance-report', label: 'Attendance Report', icon: 'bar' },
-  { id: 'leave', label: 'Leave', icon: 'calendarX' },
-  { id: 'outing-vacate', label: 'Outing / Vacate', icon: 'arrowBox' },
+  { id: 'outing', label: 'Outing', icon: 'arrowBox', group: 'OUTING MANAGEMENT' },
+  { id: 'leave', label: 'Leave', icon: 'calendarX', group: 'OUTING MANAGEMENT' },
+  { id: 'permanent-vacate', label: 'Permanent Vacate', icon: 'doorExit', group: 'OUTING MANAGEMENT' },
   { id: 'resignation', label: 'Resignation', icon: 'doorExit' },
   { id: 'remarks', label: 'Remarks / Complaints', icon: 'message' },
   { id: 'validity', label: 'Validity Report', icon: 'calendar' },
@@ -46,13 +47,20 @@ export function normalizeTraineePermissions(tp) {
 
 export function normalizeRole(role) {
   if (!role || typeof role !== 'object') return role;
-  const pages = Array.isArray(role.pages) ? Array.from(new Set(role.pages)) : [];
+  const rawPages = Array.isArray(role.pages) ? Array.from(new Set(role.pages)) : [];
   if (role.id === SUPER_ROLE) {
     return {
       ...role,
       pages: [...ASSIGNABLE_PAGES],
       traineePermissions: { ...DEFAULT_TRAINEE_PERMISSIONS },
     };
+  }
+  const hasLegacyOutingVacate = rawPages.includes('outing-vacate');
+  const pages = rawPages.filter((p) => p !== 'outing-vacate');
+  if (hasLegacyOutingVacate) {
+    for (const nextId of ['outing', 'leave', 'permanent-vacate']) {
+      if (!pages.includes(nextId)) pages.push(nextId);
+    }
   }
   return {
     ...role,
@@ -306,7 +314,7 @@ export const DEFAULT_CONFIG = {
 export const WIDGET_LABELS = {
   filters: 'Filter bar', kpis: 'KPI cards', attendanceToday: "Today's attendance summary", occupancy: 'Hostel occupancy',
   shifts: 'Shift distribution', registrations: 'Recent registrations', resignations: 'Recent resignations',
-  complaints: 'Recent complaints', outing: 'Recent outing / vacate',
+  complaints: 'Recent complaints', outing: 'Outing, Leave & Permanent Vacate',
 };
 
 /** Merge saved config over defaults so newly added options always exist. */

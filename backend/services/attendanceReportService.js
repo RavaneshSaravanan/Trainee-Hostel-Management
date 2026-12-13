@@ -194,17 +194,32 @@ export async function buildHostelAttendanceReport({
     traineeAttendanceMap.get(canonicalKey).records.push(att);
   }
 
+  const isActiveRecord = (rec) => {
+    const st = String(rec?.status || '').toUpperCase();
+    const wf = String(rec?.workflowStep || '').toUpperCase();
+    if (['CANCELLED', 'REJECTED', 'PENDING'].includes(st)) return false;
+    // Approved-only applications that have not departed yet do not mark the trainee absent/on leave
+    if (st === 'APPROVED' && wf === 'APPROVED' && !rec?.departedAt) return false;
+    return true;
+  };
+
   const detectLeaveOrOuting = (t) => {
-    const onLeave = leaves.some(
+    const onLegacyLeave = leaves.some(
       (l) => l.status !== 'CANCELLED' && l.status !== 'REJECTED' && isTraineeKeyMatch(t, l) && hasOverlapOnDate(l, cleanDate)
     );
-    if (onLeave) return { code: 'L', category: 'LEAVE', label: 'Leave' };
+    const onNewLeave = outings.some(
+      (o) =>
+        ['LEAVE', 'TEMPORARY VACATE'].includes(o.type) &&
+        isActiveRecord(o) &&
+        isTraineeKeyMatch(t, o) &&
+        hasOverlapOnDate(o, cleanDate)
+    );
+    if (onNewLeave || onLegacyLeave) return { code: 'L', category: 'LEAVE', label: 'Leave' };
 
     const onOuting = outings.some(
       (o) =>
-        o.status !== 'CANCELLED' &&
-        o.status !== 'REJECTED' &&
-        ['OUTING', 'TEMPORARY VACATE'].includes(o.type) &&
+        o.type === 'OUTING' &&
+        isActiveRecord(o) &&
         isTraineeKeyMatch(t, o) &&
         hasOverlapOnDate(o, cleanDate)
     );

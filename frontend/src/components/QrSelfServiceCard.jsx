@@ -1,15 +1,27 @@
 import { useRef, useState } from 'react';
 import { QRCodeCanvas } from 'qrcode.react';
 import { useStore } from '../store.jsx';
+import { getFrontendBaseUrl } from '../utils/api.js';
 import { Icon, Modal } from './ui.jsx';
 
-export default function QrSelfServiceCard({ title, description, hashRoute, filename }) {
-  const { notify } = useStore();
+export default function QrSelfServiceCard({
+  title,
+  description = 'Scan this QR code to submit your application.',
+  appRoute = '',
+  hashRoute = '',
+  filename = 'qr-code.png',
+  allowRegenerate = false,
+}) {
+  const { notify, config } = useStore();
   const qrBoxRef = useRef(null);
   const modalQrRef = useRef(null);
   const [viewing, setViewing] = useState(false);
+  const [regenVersion, setRegenVersion] = useState(0);
 
-  const url = `${window.location.origin}${window.location.pathname}${hashRoute}`;
+  const base = getFrontendBaseUrl(config?.frontendUrl);
+  const url = appRoute
+    ? `${base}${appRoute.startsWith('/') ? appRoute : `/${appRoute}`}`
+    : `${base}${typeof window !== 'undefined' ? window.location.pathname : '/'}${hashRoute}`;
 
   const getQrDataUrl = () => {
     const canvas = modalQrRef.current?.querySelector('canvas') || qrBoxRef.current?.querySelector('canvas');
@@ -25,7 +37,7 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
     document.body.appendChild(a);
     a.click();
     a.remove();
-    notify('QR Code downloaded.');
+    notify('QR Code downloaded as PNG.');
   };
 
   const handlePrint = () => {
@@ -70,10 +82,15 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(url);
-      notify('QR form link copied.');
+      notify('Application URL copied.');
     } catch {
       notify(url);
     }
+  };
+
+  const handleRegenerate = () => {
+    setRegenVersion((v) => v + 1);
+    notify('QR code regenerated (application URL remains unchanged).');
   };
 
   return (
@@ -87,7 +104,14 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
             onClick={() => setViewing(true)}
             title="Click to enlarge QR Code"
           >
-            <QRCodeCanvas value={url} size={132} fgColor="#1F2430" bgColor="#ffffff" includeMargin />
+            <QRCodeCanvas
+              key={`inline-${regenVersion}-${url}`}
+              value={url}
+              size={132}
+              fgColor="#1F2430"
+              bgColor="#ffffff"
+              includeMargin
+            />
           </div>
           <div className="reg-qr-text">
             <div className="card-title">
@@ -102,14 +126,19 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
                 <Icon name="eye" size={14} /> View QR
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={handleDownload}>
-                <Icon name="download" size={14} /> Download QR
+                <Icon name="download" size={14} /> Download PNG
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={handlePrint}>
                 <Icon name="print" size={14} /> Print QR
               </button>
               <button type="button" className="btn btn-ghost btn-sm" onClick={handleCopy}>
-                <Icon name="copy" size={14} /> Copy Link
+                <Icon name="copy" size={14} /> Copy URL
               </button>
+              {allowRegenerate && (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={handleRegenerate}>
+                  <Icon name="qr" size={14} /> Regenerate QR
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -122,7 +151,7 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
           extraAction={
             <div style={{ display: 'flex', gap: 8 }}>
               <button type="button" className="btn btn-ghost btn-sm" onClick={handleDownload}>
-                <Icon name="download" size={14} /> Download
+                <Icon name="download" size={14} /> Download PNG
               </button>
               <button type="button" className="btn btn-primary btn-sm" onClick={handlePrint}>
                 <Icon name="print" size={14} /> Print
@@ -131,7 +160,14 @@ export default function QrSelfServiceCard({ title, description, hashRoute, filen
           }
         >
           <div style={{ textAlign: 'center', padding: '8px 0' }} ref={modalQrRef}>
-            <QRCodeCanvas value={url} size={240} fgColor="#1F2430" bgColor="#ffffff" includeMargin />
+            <QRCodeCanvas
+              key={`modal-${regenVersion}-${url}`}
+              value={url}
+              size={240}
+              fgColor="#1F2430"
+              bgColor="#ffffff"
+              includeMargin
+            />
             <p className="muted" style={{ fontSize: 13, margin: '12px 0 6px' }}>{description}</p>
             <div className="qr-link" style={{ fontSize: 12 }}>{url}</div>
           </div>

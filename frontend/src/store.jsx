@@ -58,7 +58,7 @@ function parseProtectedRouteFromHash(rawHash) {
     return { view: 'review', params: { id: segs[1] } };
   }
   if (
-    ['dashboard', 'trainee-new', 'attendance', 'attendance-report', 'leave', 'outing-vacate', 'resignation', 'remarks', 'validity', 'reports', 'settings', 'console'].includes(root)
+    ['dashboard', 'trainee-new', 'attendance', 'attendance-report', 'outing', 'leave', 'permanent-vacate', 'resignation', 'remarks', 'validity', 'reports', 'settings', 'console'].includes(root)
   ) {
     return { view: root, params: {} };
   }

@@ -2,6 +2,7 @@ import PptxGenJS from 'pptxgenjs';
 import { fmtDate, todayStr } from './dates.js';
 import { SHIFTS, ATT_CODES, ATT_LABELS } from '../data/constants.js';
 import { occupantsOf, dayCounts } from './summary.js';
+import { getAttendancePresentAbsentCounts, normalizeAttendanceShiftCode } from './attendanceSplit.js';
 import { classifyTrainee } from './validity.js';
 
 /**
@@ -192,8 +193,7 @@ export async function exportDashboardPptx({ db, config, session, selectedHostel 
   const overallOccupancyPct = totalCapacity > 0 ? Math.round((totalOccupied / totalCapacity) * 100) : 0;
 
   const day = dayCounts(db, today);
-  const presentToday = day.final.P || 0;
-  const absentToday = day.final.A || 0;
+  const { presentToday, absentToday } = getAttendancePresentAbsentCounts(db, { date: today });
   const compliancePct = (presentToday + absentToday) > 0 ? Math.round((presentToday / (presentToday + absentToday)) * 100) : (activeInHostel > 0 ? Math.round((presentToday / activeInHostel) * 100) : 100);
 
   // ---------------- SLIDE 1: Executive Cover Slide ----------------
@@ -842,7 +842,9 @@ export async function exportDashboardPptx({ db, config, session, selectedHostel 
 
     SHIFTS.forEach((s, idx) => {
       const isAlt = idx % 2 === 1;
-      const countShift = db.attendance.filter((a) => a.date === today && a.shift === s).length;
+      const countShift = db.attendance.filter(
+        (a) => a.date === today && normalizeAttendanceShiftCode(a.shift || a.status) === s
+      ).length;
       const pctShift = presentToday > 0 ? Math.round((countShift / presentToday) * 100) : 0;
       shiftTableData.push([
         { text: `${s} Shift`, options: { bold: true, fill: { color: isAlt ? COLOR_PURPLE_LIGHT : 'FFFFFF' }, color: COLOR_TEXT_DARK } },

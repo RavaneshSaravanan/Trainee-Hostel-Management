@@ -297,3 +297,51 @@ export function buildDailyAttendanceSplit(
     },
   };
 }
+
+const PRESENT_SUMMARY_CODES = ['A', 'B', 'C', 'G', '12HRS'];
+
+/**
+ * Computes Present Today & Absent Today counts for Dashboard/exports:
+ * Uses deduplicated attendance categories (A/B/C/G/12HRS/P -> Present;
+ * ABSENT/AB/OUTING/TEMPORARY VACATE -> Absent; Week Off & Leave kept separate)
+ * and optionally folds in global Daily Summary manual overrides when unfiltered.
+ */
+export function getAttendancePresentAbsentCounts(
+  db = {},
+  { date = '', hostel = '', allowManual = true } = {}
+) {
+  const split = buildDailyAttendanceSplit(db, { date, hostel });
+  let presentToday = split.summary.presentCount;
+  let absentToday = split.summary.absentCount;
+
+  const cleanDate = String(date || '').trim();
+  const manual = allowManual && !hostel ? ((db.dailySummary || {})[cleanDate] || {}).manual : null;
+
+  if (manual && typeof manual === 'object') {
+    const rawCounts = Object.fromEntries(
+      [...PRESENT_SUMMARY_CODES, 'OUTING'].map((code) => [code, 0])
+    );
+    for (const rec of Array.isArray(db.attendance) ? db.attendance : []) {
+      if (String(rec?.date || '').trim() !== cleanDate) continue;
+      const code = normalizeAttendanceShiftCode(rec.status || rec.shift);
+      if (rawCounts[code] !== undefined) rawCounts[code] += 1;
+    }
+
+    for (const code of PRESENT_SUMMARY_CODES) {
+      const m = manual[code];
+      if (m !== undefined && m !== '' && m !== null && Number.isFinite(Number(m))) {
+        presentToday += Number(m) - rawCounts[code];
+      }
+    }
+    const mOut = manual.OUTING;
+    if (mOut !== undefined && mOut !== '' && mOut !== null && Number.isFinite(Number(mOut))) {
+      absentToday += Number(mOut) - rawCounts.OUTING;
+    }
+  }
+
+  return {
+    split,
+    presentToday: Math.max(0, presentToday),
+    absentToday: Math.max(0, absentToday),
+  };
+}

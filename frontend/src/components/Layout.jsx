@@ -77,20 +77,27 @@ export default function Layout({ children }) {
           <button className="icon-btn side-close-btn" onClick={() => setOpen(false)} aria-label="Close navigation" title="Close"><Icon name="x" size={18} /></button>
         </div>
         <nav className="side-nav">
-          {NAV.map((n) => (
-            <button key={n.id} className={`side-link ${activeId === n.id ? 'active' : ''}`} onClick={() => go(n.id)}>
-              <Icon name={n.icon} size={18} /><span>{n.label}</span>
-              {n.id === 'trainees' && (pendingApprovalsCount > 0 || pendingDetails > 0) && (
-                <span
-                  className="nav-badge"
-                  style={{ background: pendingApprovalsCount > 0 ? 'var(--red, #DC2626)' : undefined }}
-                  title={pendingApprovalsCount > 0 ? `${pendingApprovalsCount} pending trainee approval(s)` : `${pendingDetails} trainees with pending details`}
-                >
-                  {pendingApprovalsCount > 0 ? pendingApprovalsCount : pendingDetails}
-                </span>
-              )}
-            </button>
-          ))}
+          {NAV.map((n, idx) => {
+            const prevGroup = idx > 0 ? NAV[idx - 1].group : undefined;
+            const showGroupHeader = Boolean(n.group) && n.group !== prevGroup;
+            return (
+              <div key={n.id}>
+                {showGroupHeader && <div className="side-group-label">{n.group}</div>}
+                <button className={`side-link ${activeId === n.id ? 'active' : ''}`} onClick={() => go(n.id)}>
+                  <Icon name={n.icon} size={18} /><span>{n.label}</span>
+                  {n.id === 'trainees' && (pendingApprovalsCount > 0 || pendingDetails > 0) && (
+                    <span
+                      className="nav-badge"
+                      style={{ background: pendingApprovalsCount > 0 ? 'var(--red, #DC2626)' : undefined }}
+                      title={pendingApprovalsCount > 0 ? `${pendingApprovalsCount} pending trainee approval(s)` : `${pendingDetails} trainees with pending details`}
+                    >
+                      {pendingApprovalsCount > 0 ? pendingApprovalsCount : pendingDetails}
+                    </span>
+                  )}
+                </button>
+              </div>
+            );
+          })}
         </nav>
         <div className="side-user">
           <div className="side-user-avatar">{session.name.charAt(0).toUpperCase()}</div>

@@ -19,14 +19,19 @@ const ATTENDANCE_SHIFTS = [
 
 const MODE_META = {
   leave: {
-    title: 'Hostel Leave Self-Service',
-    subtitle: 'Record your Leave Out or Leave In entry.',
+    title: 'Leave Application Form',
+    subtitle: 'Submit your hostel Leave application using your Trainee ID.',
     icon: 'calendarX',
   },
   outing: {
-    title: 'Hostel Outing Self-Service',
-    subtitle: 'Record your Outing Out or Outing In entry.',
+    title: 'Outing Application Form',
+    subtitle: 'Submit your hostel Outing application using your Trainee ID.',
     icon: 'arrowBox',
+  },
+  'permanent-vacate': {
+    title: 'Permanent Vacate Application Form',
+    subtitle: 'Submit your Permanent Vacate application using your Trainee ID.',
+    icon: 'doorExit',
   },
   complaint: {
     title: 'Hostel Complaint Self-Service',
@@ -54,39 +59,35 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
   const [lookupData, setLookupData] = useState(null); // { traineeName, lookupToken }
 
   // Step 2 -> Step 3 (confirmed trainee & confirmToken)
-  const [confirmed, setConfirmed] = useState(null); // { confirmToken, trainee, activeLeave, activeOuting }
+  const [confirmed, setConfirmed] = useState(null); // { confirmToken, trainee, activeLeave, activeOuting, activePermanentVacate }
 
-  // Leave / Outing action: 'OUT' | 'IN'
-  const [action, setAction] = useState('OUT');
-
-  // Form states
-  const [leaveOut, setLeaveOut] = useState({
-    roomNo: '',
+  // Form states for Outing, Leave, Permanent Vacate, Complaint, Attendance
+  const [outingForm, setOutingForm] = useState({
     outDate: todayStr(),
     outTime: currentTimeStr(),
     expectedReturnDate: todayStr(),
-    expectedReturnTime: '18:00',
-    leaveType: 'Casual Leave',
-    reason: '',
-    remarks: '',
-  });
-  const [leaveIn, setLeaveIn] = useState({
-    inDate: todayStr(),
-    inTime: currentTimeStr(),
+    expectedReturnTime: '20:00',
+    destination: '',
+    purpose: '',
+    contactNumber: '',
     remarks: '',
   });
 
-  const [outingOut, setOutingOut] = useState({
-    roomNo: '',
+  const [leaveForm, setLeaveForm] = useState({
     outDate: todayStr(),
+    expectedReturnDate: todayStr(),
     outTime: currentTimeStr(),
-    expectedReturnTime: '20:00',
     reason: '',
+    destination: '',
+    contactNumber: '',
     remarks: '',
   });
-  const [outingIn, setOutingIn] = useState({
-    inDate: todayStr(),
-    inTime: currentTimeStr(),
+
+  const [permVacateForm, setPermVacateForm] = useState({
+    requestedVacateDate: todayStr(),
+    reason: '',
+    forwardingAddress: '',
+    contactNumber: '',
     remarks: '',
   });
 
@@ -159,18 +160,23 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
         auth: false,
       });
       setConfirmed(res);
-      const prefillRoom = res.trainee?.roomNo || '';
-      setLeaveOut((p) => ({ ...p, roomNo: prefillRoom, outDate: todayStr(), outTime: currentTimeStr() }));
-      setLeaveIn((p) => ({ ...p, inDate: todayStr(), inTime: currentTimeStr() }));
-      setOutingOut((p) => ({ ...p, roomNo: prefillRoom, outDate: todayStr(), outTime: currentTimeStr() }));
-      setOutingIn((p) => ({ ...p, inDate: todayStr(), inTime: currentTimeStr() }));
+      setOutingForm((p) => ({
+        ...p,
+        outDate: todayStr(),
+        outTime: currentTimeStr(),
+        expectedReturnDate: todayStr(),
+      }));
+      setLeaveForm((p) => ({
+        ...p,
+        outDate: todayStr(),
+        expectedReturnDate: todayStr(),
+        outTime: currentTimeStr(),
+      }));
+      setPermVacateForm((p) => ({
+        ...p,
+        requestedVacateDate: todayStr(),
+      }));
       setComplaint((p) => ({ ...p, date: todayStr() }));
-
-      if (mode === 'leave') {
-        setAction(res.activeLeave ? 'IN' : 'OUT');
-      } else if (mode === 'outing') {
-        setAction(res.activeOuting ? 'IN' : 'OUT');
-      }
       setStep('form');
     } catch (err) {
       setErrorMsg(err.message || 'Could not confirm your session. Please try again.');
@@ -182,22 +188,22 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
   const handleLeaveSubmit = async (e) => {
     e.preventDefault();
     if (submitting || !confirmed?.confirmToken) return;
+    if (leaveForm.expectedReturnDate < leaveForm.outDate) {
+      setErrorMsg('Expected Return Date cannot be before Leave Start Date.');
+      return;
+    }
     setSubmitting(true);
     setErrorMsg('');
     try {
-      const payload =
-        action === 'OUT'
-          ? { confirmToken: confirmed.confirmToken, action: 'OUT', ...leaveOut }
-          : { confirmToken: confirmed.confirmToken, action: 'IN', ...leaveIn };
       const res = await api('/api/public/qr/leave', {
         method: 'POST',
-        body: payload,
+        body: { confirmToken: confirmed.confirmToken, ...leaveForm },
         auth: false,
       });
       setSubmitResult(res);
       setStep('done');
     } catch (err) {
-      setErrorMsg(err.message || 'Failed to submit Leave form.');
+      setErrorMsg(err.message || 'Failed to submit Leave application.');
     } finally {
       setSubmitting(false);
     }
@@ -206,22 +212,44 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
   const handleOutingSubmit = async (e) => {
     e.preventDefault();
     if (submitting || !confirmed?.confirmToken) return;
+    const startDt = new Date(`${outingForm.outDate}T${outingForm.outTime}`);
+    const endDt = new Date(`${outingForm.expectedReturnDate}T${outingForm.expectedReturnTime}`);
+    if (isNaN(startDt.getTime()) || isNaN(endDt.getTime()) || endDt < startDt) {
+      setErrorMsg('Expected Return Date and Time cannot be before Departure Date and Time.');
+      return;
+    }
     setSubmitting(true);
     setErrorMsg('');
     try {
-      const payload =
-        action === 'OUT'
-          ? { confirmToken: confirmed.confirmToken, action: 'OUT', ...outingOut }
-          : { confirmToken: confirmed.confirmToken, action: 'IN', ...outingIn };
       const res = await api('/api/public/qr/outing', {
         method: 'POST',
-        body: payload,
+        body: { confirmToken: confirmed.confirmToken, ...outingForm },
         auth: false,
       });
       setSubmitResult(res);
       setStep('done');
     } catch (err) {
-      setErrorMsg(err.message || 'Failed to submit Outing form.');
+      setErrorMsg(err.message || 'Failed to submit Outing application.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handlePermanentVacateSubmit = async (e) => {
+    e.preventDefault();
+    if (submitting || !confirmed?.confirmToken) return;
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const res = await api('/api/public/qr/permanent-vacate', {
+        method: 'POST',
+        body: { confirmToken: confirmed.confirmToken, ...permVacateForm },
+        auth: false,
+      });
+      setSubmitResult(res);
+      setStep('done');
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to submit Permanent Vacate application.');
     } finally {
       setSubmitting(false);
     }
@@ -389,26 +417,9 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
             </div>
           )}
 
-          {/* STEP 3A: Leave IN / OUT Form */}
+          {/* STEP 3A: Leave Application Form */}
           {step === 'form' && mode === 'leave' && t && (
             <form onSubmit={handleLeaveSubmit}>
-              <div className="tabbar" style={{ marginBottom: 14 }}>
-                <button
-                  type="button"
-                  className={`tab ${action === 'OUT' ? 'active' : ''}`}
-                  onClick={() => { setAction('OUT'); setErrorMsg(''); }}
-                >
-                  Leave Out
-                </button>
-                <button
-                  type="button"
-                  className={`tab ${action === 'IN' ? 'active' : ''}`}
-                  onClick={() => { setAction('IN'); setErrorMsg(''); }}
-                >
-                  Leave In
-                </button>
-              </div>
-
               <div className="two-col" style={{ marginBottom: 12 }}>
                 <div>
                   <label className="field-label">Trainee ID</label>
@@ -420,55 +431,135 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                 </div>
               </div>
 
-              {action === 'OUT' ? (
+              {confirmed.activeLeave ? (
+                <div className="notice" style={{ marginBottom: 14, background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' }}>
+                  You already have an active Leave application (<strong>{confirmed.activeLeave.id}</strong> · Status: <strong>{confirmed.activeLeave.status}</strong>). Duplicate submission is blocked until it is completed or closed.
+                </div>
+              ) : (
                 <>
-                  {confirmed.activeLeave && (
-                    <div className="notice" style={{ marginBottom: 12, background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' }}>
-                      You already have an active Leave Out ({confirmed.activeLeave.id} on {fmtDate(confirmed.activeLeave.outDate)} {confirmed.activeLeave.outTime}). Please switch to <strong>Leave In</strong> to record your return.
-                    </div>
-                  )}
                   <div className="two-col">
                     <div>
-                      <label className="field-label">Room Number</label>
-                      <input
-                        className="input"
-                        value={leaveOut.roomNo}
-                        readOnly={Boolean(t.roomNo)}
-                        disabled={Boolean(t.roomNo)}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, roomNo: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Leave Type *</label>
-                      <select
-                        className="input"
-                        value={leaveOut.leaveType}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, leaveType: e.target.value })}
-                      >
-                        <option value="Casual Leave">Casual Leave</option>
-                        <option value="Sick Leave">Sick Leave</option>
-                        <option value="Emergency Leave">Emergency Leave</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div className="two-col" style={{ marginTop: 12 }}>
-                    <div>
-                      <label className="field-label">Leave Date *</label>
+                      <label className="field-label">Leave Start Date *</label>
                       <input
                         className="input"
                         type="date"
-                        value={leaveOut.outDate}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, outDate: e.target.value })}
+                        value={leaveForm.outDate}
+                        onChange={(e) => setLeaveForm({ ...leaveForm, outDate: e.target.value })}
                         required
                       />
                     </div>
                     <div>
-                      <label className="field-label">Leave Time *</label>
+                      <label className="field-label">Expected Return Date *</label>
+                      <input
+                        className="input"
+                        type="date"
+                        min={leaveForm.outDate}
+                        value={leaveForm.expectedReturnDate}
+                        onChange={(e) => setLeaveForm({ ...leaveForm, expectedReturnDate: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <div className="two-col" style={{ marginTop: 12 }}>
+                    <div>
+                      <label className="field-label">Departure Time *</label>
                       <input
                         className="input"
                         type="time"
-                        value={leaveOut.outTime}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, outTime: e.target.value })}
+                        value={leaveForm.outTime}
+                        onChange={(e) => setLeaveForm({ ...leaveForm, outTime: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">Contact Number *</label>
+                      <input
+                        className="input"
+                        type="tel"
+                        inputMode="numeric"
+                        value={leaveForm.contactNumber}
+                        onChange={(e) => setLeaveForm({ ...leaveForm, contactNumber: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <label className="field-label" style={{ marginTop: 12 }}>Reason for Leave *</label>
+                  <input
+                    className="input"
+                    value={leaveForm.reason}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, reason: e.target.value })}
+                    required
+                  />
+                  <label className="field-label" style={{ marginTop: 12 }}>Destination / Address *</label>
+                  <input
+                    className="input"
+                    value={leaveForm.destination}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, destination: e.target.value })}
+                    required
+                  />
+                  <label className="field-label" style={{ marginTop: 12 }}>Additional Remarks (Optional)</label>
+                  <input
+                    className="input"
+                    value={leaveForm.remarks}
+                    onChange={(e) => setLeaveForm({ ...leaveForm, remarks: e.target.value })}
+                  />
+                </>
+              )}
+
+              <div style={{ display: 'flex', gap: 10, marginTop: 18 }}>
+                <button type="button" className="btn btn-ghost" onClick={resetToLookup} disabled={submitting}>
+                  Change ID
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  style={{ flex: 1, justifyContent: 'center' }}
+                  disabled={submitting || Boolean(confirmed.activeLeave)}
+                >
+                  {submitting ? 'Submitting Application…' : 'Submit Leave Application'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* STEP 3B: Outing Application Form */}
+          {step === 'form' && mode === 'outing' && t && (
+            <form onSubmit={handleOutingSubmit}>
+              <div className="two-col" style={{ marginBottom: 12 }}>
+                <div>
+                  <label className="field-label">Trainee ID</label>
+                  <input className="input" value={t.traineeId} readOnly disabled />
+                </div>
+                <div>
+                  <label className="field-label">Trainee Name</label>
+                  <input className="input" value={t.traineeName} readOnly disabled />
+                </div>
+              </div>
+
+              {confirmed.activeOuting ? (
+                <div className="notice" style={{ marginBottom: 14, background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' }}>
+                  You already have an active Outing application (<strong>{confirmed.activeOuting.id}</strong> · Status: <strong>{confirmed.activeOuting.status}</strong>). Duplicate submission is blocked until it is completed or closed.
+                </div>
+              ) : (
+                <>
+                  <div className="two-col">
+                    <div>
+                      <label className="field-label">Outing Date *</label>
+                      <input
+                        className="input"
+                        type="date"
+                        value={outingForm.outDate}
+                        onChange={(e) => setOutingForm({ ...outingForm, outDate: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">Departure Time *</label>
+                      <input
+                        className="input"
+                        type="time"
+                        value={outingForm.outTime}
+                        onChange={(e) => setOutingForm({ ...outingForm, outTime: e.target.value })}
                         required
                       />
                     </div>
@@ -479,9 +570,9 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                       <input
                         className="input"
                         type="date"
-                        min={leaveOut.outDate}
-                        value={leaveOut.expectedReturnDate}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, expectedReturnDate: e.target.value })}
+                        min={outingForm.outDate}
+                        value={outingForm.expectedReturnDate}
+                        onChange={(e) => setOutingForm({ ...outingForm, expectedReturnDate: e.target.value })}
                         required
                       />
                     </div>
@@ -490,67 +581,46 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                       <input
                         className="input"
                         type="time"
-                        value={leaveOut.expectedReturnTime}
-                        onChange={(e) => setLeaveOut({ ...leaveOut, expectedReturnTime: e.target.value })}
+                        value={outingForm.expectedReturnTime}
+                        onChange={(e) => setOutingForm({ ...outingForm, expectedReturnTime: e.target.value })}
                         required
                       />
                     </div>
                   </div>
-                  <label className="field-label" style={{ marginTop: 12 }}>Reason for Leave *</label>
+                  <div className="two-col" style={{ marginTop: 12 }}>
+                    <div>
+                      <label className="field-label">Destination *</label>
+                      <input
+                        className="input"
+                        value={outingForm.destination}
+                        onChange={(e) => setOutingForm({ ...outingForm, destination: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label">Contact Number *</label>
+                      <input
+                        className="input"
+                        type="tel"
+                        inputMode="numeric"
+                        value={outingForm.contactNumber}
+                        onChange={(e) => setOutingForm({ ...outingForm, contactNumber: e.target.value })}
+                        required
+                      />
+                    </div>
+                  </div>
+                  <label className="field-label" style={{ marginTop: 12 }}>Purpose of Outing *</label>
                   <input
                     className="input"
-                    value={leaveOut.reason}
-                    onChange={(e) => setLeaveOut({ ...leaveOut, reason: e.target.value })}
+                    value={outingForm.purpose}
+                    onChange={(e) => setOutingForm({ ...outingForm, purpose: e.target.value })}
                     required
                   />
-                  <label className="field-label" style={{ marginTop: 12 }}>Remarks (Optional)</label>
+                  <label className="field-label" style={{ marginTop: 12 }}>Additional Remarks (Optional)</label>
                   <input
                     className="input"
-                    value={leaveOut.remarks}
-                    onChange={(e) => setLeaveOut({ ...leaveOut, remarks: e.target.value })}
-                  />
-                </>
-              ) : (
-                <>
-                  {confirmed.activeLeave ? (
-                    <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '10px 12px', fontSize: 13, marginBottom: 12 }}>
-                      <div><strong>Active Leave:</strong> {confirmed.activeLeave.id}</div>
-                      <div><strong>Departed:</strong> {fmtDate(confirmed.activeLeave.outDate)} at {confirmed.activeLeave.outTime}</div>
-                      <div><strong>Reason:</strong> {confirmed.activeLeave.reason || '—'}</div>
-                    </div>
-                  ) : (
-                    <div className="notice" style={{ marginBottom: 12, background: '#fef2f2', borderColor: '#fecaca', color: '#991b1b' }}>
-                      No active Leave Out record found. You must submit Leave Out before submitting Leave In.
-                    </div>
-                  )}
-                  <div className="two-col">
-                    <div>
-                      <label className="field-label">Actual Return Date *</label>
-                      <input
-                        className="input"
-                        type="date"
-                        min={confirmed.activeLeave?.outDate || undefined}
-                        value={leaveIn.inDate}
-                        onChange={(e) => setLeaveIn({ ...leaveIn, inDate: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Actual Return Time *</label>
-                      <input
-                        className="input"
-                        type="time"
-                        value={leaveIn.inTime}
-                        onChange={(e) => setLeaveIn({ ...leaveIn, inTime: e.target.value })}
-                        required
-                      />
-                    </div>
-                  </div>
-                  <label className="field-label" style={{ marginTop: 12 }}>Remarks (Optional)</label>
-                  <input
-                    className="input"
-                    value={leaveIn.remarks}
-                    onChange={(e) => setLeaveIn({ ...leaveIn, remarks: e.target.value })}
+                    value={outingForm.remarks}
+                    onChange={(e) => setOutingForm({ ...outingForm, remarks: e.target.value })}
                   />
                 </>
               )}
@@ -563,34 +633,17 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                   type="submit"
                   className="btn btn-primary"
                   style={{ flex: 1, justifyContent: 'center' }}
-                  disabled={submitting || (action === 'OUT' && Boolean(confirmed.activeLeave)) || (action === 'IN' && !confirmed.activeLeave)}
+                  disabled={submitting || Boolean(confirmed.activeOuting)}
                 >
-                  {submitting ? 'Submitting…' : action === 'OUT' ? 'Submit Leave Out' : 'Submit Leave In'}
+                  {submitting ? 'Submitting Application…' : 'Submit Outing Application'}
                 </button>
               </div>
             </form>
           )}
 
-          {/* STEP 3B: Outing IN / OUT Form */}
-          {step === 'form' && mode === 'outing' && t && (
-            <form onSubmit={handleOutingSubmit}>
-              <div className="tabbar" style={{ marginBottom: 14 }}>
-                <button
-                  type="button"
-                  className={`tab ${action === 'OUT' ? 'active' : ''}`}
-                  onClick={() => { setAction('OUT'); setErrorMsg(''); }}
-                >
-                  Outing Out
-                </button>
-                <button
-                  type="button"
-                  className={`tab ${action === 'IN' ? 'active' : ''}`}
-                  onClick={() => { setAction('IN'); setErrorMsg(''); }}
-                >
-                  Outing In
-                </button>
-              </div>
-
+          {/* STEP 3E: Permanent Vacate Application Form */}
+          {step === 'form' && mode === 'permanent-vacate' && t && (
+            <form onSubmit={handlePermanentVacateSubmit}>
               <div className="two-col" style={{ marginBottom: 12 }}>
                 <div>
                   <label className="field-label">Trainee ID</label>
@@ -602,112 +655,55 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                 </div>
               </div>
 
-              {action === 'OUT' ? (
-                <>
-                  {confirmed.activeOuting && (
-                    <div className="notice" style={{ marginBottom: 12, background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' }}>
-                      You already have an active Outing Out ({confirmed.activeOuting.id} on {fmtDate(confirmed.activeOuting.outDate)} {confirmed.activeOuting.outTime}). Please switch to <strong>Outing In</strong> to record your return.
-                    </div>
-                  )}
-                  <div className="two-col">
-                    <div>
-                      <label className="field-label">Room Number</label>
-                      <input
-                        className="input"
-                        value={outingOut.roomNo}
-                        readOnly={Boolean(t.roomNo)}
-                        disabled={Boolean(t.roomNo)}
-                        onChange={(e) => setOutingOut({ ...outingOut, roomNo: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Outing Date *</label>
-                      <input
-                        className="input"
-                        type="date"
-                        value={outingOut.outDate}
-                        onChange={(e) => setOutingOut({ ...outingOut, outDate: e.target.value })}
-                        required
-                      />
-                    </div>
-                  </div>
-                  <div className="two-col" style={{ marginTop: 12 }}>
-                    <div>
-                      <label className="field-label">Outing Time *</label>
-                      <input
-                        className="input"
-                        type="time"
-                        value={outingOut.outTime}
-                        onChange={(e) => setOutingOut({ ...outingOut, outTime: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Expected Return Time *</label>
-                      <input
-                        className="input"
-                        type="time"
-                        value={outingOut.expectedReturnTime}
-                        onChange={(e) => setOutingOut({ ...outingOut, expectedReturnTime: e.target.value })}
-                        required
-                      />
-                    </div>
-                  </div>
-                  <label className="field-label" style={{ marginTop: 12 }}>Reason *</label>
-                  <input
-                    className="input"
-                    value={outingOut.reason}
-                    onChange={(e) => setOutingOut({ ...outingOut, reason: e.target.value })}
-                    required
-                  />
-                  <label className="field-label" style={{ marginTop: 12 }}>Remarks (Optional)</label>
-                  <input
-                    className="input"
-                    value={outingOut.remarks}
-                    onChange={(e) => setOutingOut({ ...outingOut, remarks: e.target.value })}
-                  />
-                </>
+              {confirmed.activePermanentVacate ? (
+                <div className="notice" style={{ marginBottom: 14, background: '#fffbeb', borderColor: '#fde68a', color: '#92400e' }}>
+                  You already have a Permanent Vacate application (<strong>{confirmed.activePermanentVacate.id}</strong> · Status: <strong>{confirmed.activePermanentVacate.status}</strong>).
+                </div>
               ) : (
                 <>
-                  {confirmed.activeOuting ? (
-                    <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: 8, padding: '10px 12px', fontSize: 13, marginBottom: 12 }}>
-                      <div><strong>Active Outing:</strong> {confirmed.activeOuting.id}</div>
-                      <div><strong>Departed:</strong> {fmtDate(confirmed.activeOuting.outDate)} at {confirmed.activeOuting.outTime}</div>
-                      <div><strong>Reason:</strong> {confirmed.activeOuting.reason || '—'}</div>
-                    </div>
-                  ) : (
-                    <div className="notice" style={{ marginBottom: 12, background: '#fef2f2', borderColor: '#fecaca', color: '#991b1b' }}>
-                      No active Outing Out record found. You must submit Outing Out before submitting Outing In.
-                    </div>
-                  )}
                   <div className="two-col">
                     <div>
-                      <label className="field-label">Actual Return Date *</label>
+                      <label className="field-label">Requested Permanent Vacate Date *</label>
                       <input
                         className="input"
                         type="date"
-                        min={confirmed.activeOuting?.outDate || undefined}
-                        value={outingIn.inDate}
-                        onChange={(e) => setOutingIn({ ...outingIn, inDate: e.target.value })}
+                        value={permVacateForm.requestedVacateDate}
+                        onChange={(e) => setPermVacateForm({ ...permVacateForm, requestedVacateDate: e.target.value })}
                         required
                       />
                     </div>
                     <div>
-                      <label className="field-label">Actual Return Time *</label>
+                      <label className="field-label">Contact Number *</label>
                       <input
                         className="input"
-                        type="time"
-                        value={outingIn.inTime}
-                        onChange={(e) => setOutingIn({ ...outingIn, inTime: e.target.value })}
+                        type="tel"
+                        inputMode="numeric"
+                        value={permVacateForm.contactNumber}
+                        onChange={(e) => setPermVacateForm({ ...permVacateForm, contactNumber: e.target.value })}
                         required
                       />
                     </div>
                   </div>
-                  <label className="field-label" style={{ marginTop: 12 }}>Remarks (Optional)</label>
+                  <label className="field-label" style={{ marginTop: 12 }}>Reason for Permanent Vacate *</label>
                   <input
                     className="input"
-                    value={outingIn.remarks}
-                    onChange={(e) => setOutingIn({ ...outingIn, remarks: e.target.value })}
+                    value={permVacateForm.reason}
+                    onChange={(e) => setPermVacateForm({ ...permVacateForm, reason: e.target.value })}
+                    required
+                  />
+                  <label className="field-label" style={{ marginTop: 12 }}>Forwarding Address *</label>
+                  <textarea
+                    className="input"
+                    rows={3}
+                    value={permVacateForm.forwardingAddress}
+                    onChange={(e) => setPermVacateForm({ ...permVacateForm, forwardingAddress: e.target.value })}
+                    required
+                  />
+                  <label className="field-label" style={{ marginTop: 12 }}>Additional Remarks (Optional)</label>
+                  <input
+                    className="input"
+                    value={permVacateForm.remarks}
+                    onChange={(e) => setPermVacateForm({ ...permVacateForm, remarks: e.target.value })}
                   />
                 </>
               )}
@@ -720,9 +716,9 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                   type="submit"
                   className="btn btn-primary"
                   style={{ flex: 1, justifyContent: 'center' }}
-                  disabled={submitting || (action === 'OUT' && Boolean(confirmed.activeOuting)) || (action === 'IN' && !confirmed.activeOuting)}
+                  disabled={submitting || Boolean(confirmed.activePermanentVacate)}
                 >
-                  {submitting ? 'Submitting…' : action === 'OUT' ? 'Submit Outing Out' : 'Submit Outing In'}
+                  {submitting ? 'Submitting Application…' : 'Submit Permanent Vacate Application'}
                 </button>
               </div>
             </form>
@@ -979,9 +975,9 @@ export default function PublicQrSelfService({ mode = 'leave' }) {
                   </div>
                 </div>
               )}
-              {(submitResult.complaintId || submitResult.record?.id) && (
+              {(submitResult.applicationId || submitResult.complaintId || submitResult.record?.id) && (
                 <div style={{ display: 'inline-block', background: '#f5f3ff', border: '1px solid #ddd6fe', padding: '8px 14px', borderRadius: 8, fontFamily: 'monospace', fontWeight: 700, color: '#4c1d95', marginBottom: 16 }}>
-                  Reference ID: {submitResult.complaintId || submitResult.record.id}
+                  Reference ID: {submitResult.applicationId || submitResult.complaintId || submitResult.record.id}
                 </div>
               )}
               <div>

@@ -182,6 +182,15 @@ textarea.input { resize: vertical; }
 .side-brand-sub { font-size: 11px; color: #C9B9E8; }
 
 .side-nav { display: flex; flex-direction: column; gap: 2px; flex: 1; overflow-y: auto; }
+.side-group-label {
+  padding: 12px 12px 4px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: .07em;
+  color: #B79EE0;
+  text-transform: uppercase;
+  user-select: none;
+}
 .side-link {
   display: flex; align-items: center; gap: 11px; padding: 10px 12px; border-radius: 10px;
   background: transparent; border: none; color: #D9CBEF; font-size: 13.5px; font-weight: 600;

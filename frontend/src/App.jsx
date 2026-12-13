@@ -9,7 +9,10 @@ import NewTrainee from './pages/NewTrainee.jsx';
 import TraineeProfile from './pages/TraineeProfile.jsx';
 import Attendance from './pages/Attendance.jsx';
 import AttendanceReport from './pages/AttendanceReport.jsx';
-import { Leave, OutingVacate, Resignation, Remarks } from './pages/Records.jsx';
+import OutingManagement from './pages/OutingManagement.jsx';
+import LeaveManagement from './pages/LeaveManagement.jsx';
+import PermanentVacateManagement from './pages/PermanentVacateManagement.jsx';
+import { Resignation, Remarks } from './pages/Records.jsx';
 import Reports from './pages/Reports.jsx';
 import Settings from './pages/Settings.jsx';
 import Console from './pages/Console.jsx';
@@ -32,8 +35,9 @@ const ROUTES = {
   review: TraineeReview,
   attendance: Attendance,
   'attendance-report': AttendanceReport,
-  leave: Leave,
-  'outing-vacate': OutingVacate,
+  outing: OutingManagement,
+  leave: LeaveManagement,
+  'permanent-vacate': PermanentVacateManagement,
   resignation: Resignation,
   remarks: Remarks,
   validity: ValidityReport,
@@ -144,10 +148,24 @@ export default function App() {
     return <ResetPassword token={token} onComplete={() => { window.location.hash = '#/'; }} />;
   }
   if (hash.startsWith('#/register')) return <Register />;
-  if (hash.split('?')[0] === '#/qr/leave') return <PublicQrSelfService mode="leave" />;
-  if (hash.split('?')[0] === '#/qr/outing') return <PublicQrSelfService mode="outing" />;
-  if (hash.split('?')[0] === '#/qr/complaint') return <PublicQrSelfService mode="complaint" />;
-  if (hash.split('?')[0] === '#/qr/attendance') return <PublicQrSelfService mode="attendance" />;
+  const cleanPath = (typeof window !== 'undefined' ? window.location.pathname : '').replace(/\/+$/, '');
+  const cleanHash = hash.split('?')[0];
+
+  if (cleanPath === '/trainee-application/outing' || cleanHash === '#/trainee-application/outing' || cleanHash === '#/qr/outing') {
+    return <PublicQrSelfService mode="outing" />;
+  }
+  if (cleanPath === '/trainee-application/leave' || cleanHash === '#/trainee-application/leave' || cleanHash === '#/qr/leave') {
+    return <PublicQrSelfService mode="leave" />;
+  }
+  if (
+    cleanPath === '/trainee-application/permanent-vacate' ||
+    cleanHash === '#/trainee-application/permanent-vacate' ||
+    cleanHash === '#/qr/permanent-vacate'
+  ) {
+    return <PublicQrSelfService mode="permanent-vacate" />;
+  }
+  if (cleanHash === '#/qr/complaint') return <PublicQrSelfService mode="complaint" />;
+  if (cleanHash === '#/qr/attendance') return <PublicQrSelfService mode="attendance" />;
 
   // Public ID card QR verification page (phone camera / normal QR reader) — no login.
   if (hash.startsWith('#/verify/')) {

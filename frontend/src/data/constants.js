@@ -99,10 +99,15 @@ export const ROOM_HOLDING_STATUSES = ['ACTIVE', 'ON LEAVE', 'OUTING', 'TEMPORARY
 
 export const STATUS_COLOR = {
   'PENDING REVIEW': 'gray',
-  PENDING: 'gray',
+  PENDING: 'amber',
   ACTIVE: 'green',
   'ON LEAVE': 'amber',
   OUTING: 'blue',
+  OUTSIDE: 'blue',
+  DEPARTED: 'amber',
+  RETURNED: 'green',
+  COMPLETED: 'green',
+  OVERDUE: 'red',
   'TEMPORARY VACATE': 'orange',
   'PERMANENT VACATE': 'red',
   RESIGNED: 'red',

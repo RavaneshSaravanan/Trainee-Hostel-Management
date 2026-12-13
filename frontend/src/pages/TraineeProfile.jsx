@@ -22,6 +22,7 @@ import VerticalIdCard from '../components/VerticalIdCard.jsx';
 import { addDays, fmtDate, todayStr } from '../utils/dates.js';
 import { computeSummary } from '../utils/summary.js';
 import { classifyTrainee } from '../utils/validity.js';
+import { getEffectiveApplicationStatus } from '../utils/applicationStatus.js';
 
 function maskAadhaar(num) {
   if (!num) return '—';
@@ -660,7 +661,7 @@ function Edit({ t }) {
         )}
 
         <div className="form-foot">
-          <div className="muted">Hostel status, room and QR are managed through Approve, Change Room and Outing / Vacate actions.</div>
+          <div className="muted">Hostel status, room and QR are managed through Approve, Change Room and Outing Management actions.</div>
           <button
             className="btn btn-primary"
             type="submit"
@@ -702,11 +703,18 @@ function Page1({ t, range, setRange }) {
   const id = t.traineeId;
 
   const att = db.attendance.filter((a) => a.traineeId === id && a.date >= from && a.date <= to).sort((a, b) => (a.date < b.date ? 1 : -1));
-  const leaves = db.leaves.filter((l) => l.traineeId === id && l.toDate >= from && l.fromDate <= to);
-  const ov = db.outingVacate.filter((o) => {
-    if (o.traineeId !== id || o.type === 'PERMANENT VACATE') return false;
-    const end = o.expectedReturn || o.fromDate;
-    return o.fromDate <= to && end >= from;
+  const legacyLeaves = db.leaves.filter((l) => l.traineeId === id && l.toDate >= from && l.fromDate <= to);
+  const ovLeaves = db.outingVacate.filter((o) => {
+    if (o.traineeId !== id || !['LEAVE', 'TEMPORARY VACATE'].includes(o.type)) return false;
+    const start = o.outDate || o.fromDate || o.applicationDate || o.date || '';
+    const end = o.inDate || o.expectedReturnDate || o.expectedReturn || start;
+    return start <= to && end >= from;
+  });
+  const outings = db.outingVacate.filter((o) => {
+    if (o.traineeId !== id || o.type !== 'OUTING') return false;
+    const start = o.outDate || o.fromDate || o.applicationDate || o.date || '';
+    const end = o.inDate || o.expectedReturnDate || o.expectedReturn || start;
+    return start <= to && end >= from;
   });
   const perm = db.outingVacate.filter((o) => o.traineeId === id && o.type === 'PERMANENT VACATE'); // all of it, not range-limited
   const resign = db.resignations.filter((r) => r.traineeId === id);
@@ -728,19 +736,44 @@ function Page1({ t, range, setRange }) {
             <button className="btn btn-ghost btn-xs" onClick={() => navigate('attendance', { traineeId: id, date: a.date })}><Icon name="edit" size={13} /> Edit</button>,
           ])} />
         </Card>
-        <Card title="Leave" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('leave', { traineeId: id })}>Manage</button>}>
-          <Table headers={['Leave Date', 'From', 'To', 'Days', 'Reason', 'Status', 'Remarks']} rows={leaves.map((l) => [
-            fmtDate(l.leaveDate), fmtDate(l.fromDate), fmtDate(l.toDate), l.days, l.reason, <Badge status={l.status} />, l.remarks || '—',
-          ])} />
+        <Card title="Leave Applications" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('leave', { traineeId: id })}>Manage</button>}>
+          <Table
+            headers={['Ref ID', 'Start Date', 'Expected / Return', 'Reason', 'Status', 'Remarks']}
+            rows={[
+              ...ovLeaves.map((l) => [
+                l.id,
+                fmtDate(l.outDate || l.fromDate || l.date),
+                l.inDate ? fmtDate(l.inDate) : fmtDate(l.expectedReturnDate || l.expectedReturn),
+                l.reason || '—',
+                <Badge status={getEffectiveApplicationStatus(l)} />,
+                l.remarks || '—',
+              ]),
+              ...legacyLeaves.map((l) => [
+                l.id,
+                fmtDate(l.fromDate),
+                fmtDate(l.toDate),
+                l.reason || l.leaveType || '—',
+                <Badge status={l.status || 'APPROVED'} />,
+                l.remarks || '—',
+              ]),
+            ]}
+          />
         </Card>
       </div>
 
       <div className="grid-2">
-        <Card title="Outing / Temporary Vacate" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('outing-vacate', { traineeId: id })}>Manage</button>}>
-          <Table headers={['Date', 'Type', 'From / To', 'Reason', 'Status', 'Remarks']} rows={ov.map((o) => [
-            fmtDate(o.date), <Badge status={o.type} />, `${fmtDate(o.fromDate)} → ${o.expectedReturn ? fmtDate(o.expectedReturn) : '—'}`,
-            o.reason, <Badge status={o.status} />, o.remarks || '—',
-          ])} />
+        <Card title="Outing Applications" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('outing', { traineeId: id })}>Manage</button>}>
+          <Table
+            headers={['Ref ID', 'Outing Date', 'Expected / Return', 'Purpose', 'Status', 'Remarks']}
+            rows={outings.map((o) => [
+              o.id,
+              fmtDate(o.outDate || o.fromDate || o.date),
+              o.inDate ? fmtDate(o.inDate) : o.expectedReturnDate ? fmtDate(o.expectedReturnDate) : (o.expectedReturnTime || '—'),
+              o.purpose || o.reason || '—',
+              <Badge status={getEffectiveApplicationStatus(o)} />,
+              o.remarks || '—',
+            ])}
+          />
         </Card>
         <Card title="Resignation" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('resignation', { traineeId: id })}>Manage</button>}>
           <Table headers={['Resignation Date', 'Last Working Date', 'Reason', 'Remarks', 'Status']} rows={resign.map((r) => [
@@ -749,9 +782,16 @@ function Page1({ t, range, setRange }) {
         </Card>
       </div>
 
-      <Card title="Permanent Vacate" sub="Stored in OUTING_VACATE with TYPE = PERMANENT VACATE" noPad>
-        <Table headers={['Date', 'Reason', 'Status', 'Remarks']} empty="Trainee has not been permanently vacated."
-          rows={perm.map((o) => [fmtDate(o.fromDate), o.reason, <Badge status={o.status} />, o.remarks || '—'])} />
+      <Card title="Permanent Vacate" noPad action={<button className="btn btn-ghost btn-xs" onClick={() => navigate('permanent-vacate', { traineeId: id })}>Manage</button>}>
+        <Table headers={['Ref ID', 'Requested Date', 'Actual Vacate Date', 'Reason', 'Status', 'Remarks']} empty="No Permanent Vacate application."
+          rows={perm.map((o) => [
+            o.id,
+            fmtDate(o.requestedVacateDate || o.outDate || o.fromDate),
+            o.actualVacateDate ? fmtDate(o.actualVacateDate) : 'Pending',
+            o.reason || '—',
+            <Badge status={getEffectiveApplicationStatus(o)} />,
+            o.remarks || '—',
+          ])} />
       </Card>
     </>
   );

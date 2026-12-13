@@ -45,10 +45,17 @@ export function computeSummary(db, traineeId, from, to) {
   let tempVacateDays = 0;
   let permVacateDays = 0;
   (db.outingVacate || [])
-    .filter((o) => o.traineeId === traineeId && (o.type === 'TEMPORARY VACATE' || o.type === 'PERMANENT VACATE'))
+    .filter(
+      (o) =>
+        o.traineeId === traineeId &&
+        ['LEAVE', 'TEMPORARY VACATE', 'PERMANENT VACATE'].includes(o.type) &&
+        !['PENDING', 'REJECTED'].includes(String(o.status || '').toUpperCase())
+    )
     .forEach((o) => {
-      const days = overlapDays(o.fromDate, o.expectedReturn || to, from, to);
-      if (o.type === 'TEMPORARY VACATE') tempVacateDays += days;
+      const start = o.actualVacateDate || o.requestedVacateDate || o.fromDate || o.outDate || o.date;
+      const end = o.type === 'PERMANENT VACATE' ? to : (o.inDate || o.expectedReturnDate || o.expectedReturn || to);
+      const days = start ? overlapDays(start, end, from, to) : 0;
+      if (o.type === 'LEAVE' || o.type === 'TEMPORARY VACATE') tempVacateDays += days;
       else permVacateDays += days;
     });
 

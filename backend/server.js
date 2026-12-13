@@ -28,6 +28,7 @@ import attendanceRoutes from './routes/attendanceRoutes.js';
 import attendanceReportRoutes from './routes/attendanceReportRoutes.js';
 import validityRoutes from './routes/validity.js';
 import recordsRoutes from './routes/recordsRoutes.js';
+import applicationRoutes from './routes/applicationRoutes.js';
 import bulkImportRoutes from './routes/bulkImportRoutes.js';
 import traineesRoutes from './routes/traineesRoutes.js';
 
@@ -212,6 +213,7 @@ app.use('/api', attendanceRoutes);
 app.use('/api', attendanceReportRoutes);
 app.use('/api', validityRoutes);
 app.use('/api', recordsRoutes);
+app.use('/api', applicationRoutes);
 app.use('/api', bulkImportRoutes);
 app.use('/api', traineesRoutes);
 

@@ -2,8 +2,14 @@ import { useMemo, useState } from 'react';
 import { useStore } from '../store.jsx';
 import { SHIFTS, HOSTEL_STATUSES, ATT_CODES, ATT_LABELS } from '../data/constants.js';
 import { Badge, Card, Icon, Table } from '../components/ui.jsx';
-import { fmtDate, todayStr } from '../utils/dates.js';
+import { fmtDate, todayStr, addDays } from '../utils/dates.js';
 import { dayCounts, occupantsOf } from '../utils/summary.js';
+import {
+  buildDailyAttendanceSplit,
+  getAttendancePresentAbsentCounts,
+  normalizeAttendanceShiftCode,
+} from '../utils/attendanceSplit.js';
+import { getEffectiveApplicationStatus } from '../utils/applicationStatus.js';
 import { isComplete } from '../utils/details.js';
 import { classifyTrainee, normalizeDateStr } from '../utils/validity.js';
 import { exportDashboardPptx } from '../utils/pptxExport.js';
@@ -55,11 +61,36 @@ export default function Dashboard() {
   }, [db.trainees, f]);
 
   const ids = useMemo(() => new Set(ts.map((t) => t.traineeId)), [ts]);
+  const qrIds = useMemo(() => new Set(ts.map((t) => t.qrId).filter(Boolean)), [ts]);
   const nameOf = (id) => (db.trainees.find((t) => t.traineeId === id) || {}).name || '';
   const count = (fn) => ts.filter(fn).length;
 
   const today = todayStr();
-  const day = dayCounts(db, today);
+  const splitSourceDb = useMemo(() => {
+    if (!f.from && !f.to) return db;
+    return {
+      ...db,
+      trainees: ts,
+      attendance: (db.attendance || []).filter(
+        (a) => (a.traineeId && ids.has(a.traineeId)) || (a.qrId && qrIds.has(a.qrId))
+      ),
+    };
+  }, [db, ts, ids, qrIds, f.from, f.to]);
+
+  const day = useMemo(() => dayCounts(splitSourceDb, today), [splitSourceDb, today]);
+  const {
+    split: todaySplit,
+    presentToday,
+    absentToday,
+  } = useMemo(
+    () =>
+      getAttendancePresentAbsentCounts(splitSourceDb, {
+        date: today,
+        hostel: f.hostel,
+        allowManual: !filtered,
+      }),
+    [splitSourceDb, today, f.hostel, filtered]
+  );
 
   // ---------------- Hostel Aggregations ----------------
   const hostelRows = useMemo(() => {
@@ -76,7 +107,9 @@ export default function Dashboard() {
         const pct = cap > 0 ? Math.round((occupied / cap) * 100) : 0;
         const freeTrainees = ts.filter((t) => t.hostel === h.name && t.hostelStatus === 'ACTIVE' && classifyTrainee(t, today).isFree).length;
         const paidTrainees = ts.filter((t) => t.hostel === h.name && t.hostelStatus === 'ACTIVE' && classifyTrainee(t, today).isPaid).length;
-        const presentToday = db.attendance.filter((a) => a.date === today && a.hostel === h.name && (a.status === 'P' || a.code === 'P' || a.shift)).length;
+        const hostelPresentToday = todaySplit.markedList.filter(
+          (m) => m.hostelName === h.name && m.statusCategory === 'PRESENT'
+        ).length;
 
         return {
           name: h.name,
@@ -88,10 +121,10 @@ export default function Dashboard() {
           pct,
           freeTrainees,
           paidTrainees,
-          presentToday,
+          presentToday: hostelPresentToday,
         };
       });
-  }, [db.hostels, db.attendance, f.hostel, ids, ts, today]);
+  }, [db, f.hostel, ids, ts, today, todaySplit]);
 
   // Total capacity and occupied beds
   const totalCapacity = hostelRows.reduce((s, h) => s + h.cap, 0);
@@ -105,14 +138,24 @@ export default function Dashboard() {
 
   // Attendance metrics
   const activeInHostel = count((t) => t.hostelStatus === 'ACTIVE');
-  const presentToday = day.final.P || 0;
-  const absentToday = day.final.A || 0;
-  const activeOnLeaveOuting = count((t) => t.hostelStatus === 'ON LEAVE' || t.hostelStatus === 'OUTING');
   const complianceRate = (presentToday + absentToday) > 0
     ? Math.round((presentToday / (presentToday + absentToday)) * 100)
     : activeInHostel > 0
     ? Math.round((presentToday / activeInHostel) * 100)
     : 100;
+
+  // Separate Outing, Leave, and Permanent Vacate Application counts from MongoDB records
+  const scopedApplications = useMemo(() => {
+    return (db.outingVacate || []).filter((o) => {
+      if (f.hostel && o.hostel && o.hostel !== f.hostel && !ids.has(o.traineeId)) return false;
+      if ((f.from || f.to) && !ids.has(o.traineeId)) return false;
+      return true;
+    });
+  }, [db.outingVacate, f.hostel, f.from, f.to, ids]);
+
+  const outingApplicationsCount = scopedApplications.filter((o) => o.type === 'OUTING').length;
+  const leaveApplicationsCount = scopedApplications.filter((o) => ['LEAVE', 'TEMPORARY VACATE'].includes(o.type)).length;
+  const permVacateApplicationsCount = scopedApplications.filter((o) => o.type === 'PERMANENT VACATE').length;
 
   // Food Preference & Gender statistics (dynamic from filtered trainee records, safely handling legacy values)
   const eligibleDemographics = ts.filter(
@@ -156,31 +199,37 @@ export default function Dashboard() {
     { label: 'Female Trainees', value: femaleCount, icon: 'users', color: '#DB2777' },
     { label: 'Present Today', value: presentToday, icon: 'check', color: '#16A34A' },
     { label: 'Absent Today', value: absentToday, icon: 'x', color: '#DC2626' },
-    { label: 'On Leave / Outing', value: activeOnLeaveOuting, icon: 'calendarX', color: '#6366F1' },
     { label: 'Today Compliance Rate', value: `${complianceRate}%`, icon: 'checkSquare', color: complianceRate >= 80 ? '#16A34A' : '#DC2626' },
+    { label: 'Outing Applications', value: outingApplicationsCount, icon: 'arrowBox', color: '#2563EB' },
+    { label: 'Leave Applications', value: leaveApplicationsCount, icon: 'calendarX', color: '#D97706' },
+    { label: 'Permanent Vacate Applications', value: permVacateApplicationsCount, icon: 'doorExit', color: '#DC2626' },
   ];
 
   // ---------------- Chart 4 Data: Past 7 Days Attendance Trend ----------------
   const past7DaysData = useMemo(() => {
     const res = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const ds = d.toISOString().slice(0, 10);
+      const ds = addDays(today, -i);
+      const d = new Date(ds + 'T00:00:00');
       const label = d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
-      const c = db.attendance.filter((a) => a.date === ds && (a.status === 'P' || a.code === 'P' || a.shift)).length;
+      const c = buildDailyAttendanceSplit(splitSourceDb, { date: ds, hostel: f.hostel }).summary.presentCount;
       res.push({ label, count: c, date: ds });
     }
     return res;
-  }, [db.attendance]);
+  }, [splitSourceDb, today, f.hostel]);
 
   // ---------------- Chart 5 Data: Today Shift Breakdown ----------------
   const shiftData = useMemo(() => {
     return SHIFTS.map((s) => {
-      const c = db.attendance.filter((a) => a.date === today && a.shift === s).length;
+      const c = splitSourceDb.attendance.filter(
+        (a) =>
+          a.date === today &&
+          (!f.hostel || a.hostel === f.hostel) &&
+          normalizeAttendanceShiftCode(a.shift || a.status) === s
+      ).length;
       return { shift: s, label: `${s} Shift`, count: c };
     });
-  }, [db.attendance, today]);
+  }, [splitSourceDb.attendance, today, f.hostel]);
 
   // ---------------- Chart 6 Data: Monthly Joining (Last 6 Months) ----------------
   const monthlyJoiningData = useMemo(() => {
@@ -202,22 +251,22 @@ export default function Dashboard() {
   const leaveVsOutingData = useMemo(() => {
     const res = [];
     for (let i = 4; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      const ds = d.toISOString().slice(0, 10);
+      const ds = addDays(today, -i);
+      const d = new Date(ds + 'T00:00:00');
       const label = d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
-      const leaves = db.leaves.filter((l) => l.date === ds || l.startDate === ds).length;
-      const outings = db.outingVacate.filter((o) => o.date === ds && o.type === 'OUTING').length;
+      const dayRec = (o) => String(o.outDate || o.fromDate || o.applicationDate || o.date || '').slice(0, 10) === ds;
+      const leaves = scopedApplications.filter((o) => dayRec(o) && ['LEAVE', 'TEMPORARY VACATE'].includes(o.type)).length;
+      const outings = scopedApplications.filter((o) => dayRec(o) && o.type === 'OUTING').length;
       res.push({ label, leaves, outings, date: ds });
     }
     return res;
-  }, [db.leaves, db.outingVacate]);
+  }, [scopedApplications, today]);
 
   // Recent operational activity
   const recentRegs = [...ts].sort((a, b) => (b.submissionDate > a.submissionDate ? 1 : -1)).slice(0, 5);
   const recentResign = db.resignations.filter((r) => ids.has(r.traineeId)).sort((a, b) => (b.resignationDate > a.resignationDate ? 1 : -1)).slice(0, 5);
   const recentComplaints = db.remarks.filter((r) => r.type === 'COMPLAINT' && ids.has(r.traineeId)).sort((a, b) => (b.date > a.date ? 1 : -1)).slice(0, 5);
-  const recentOv = db.outingVacate.filter((r) => ids.has(r.traineeId)).sort((a, b) => (b.date > a.date ? 1 : -1)).slice(0, 5);
+  const recentOv = scopedApplications.slice(0, 5);
 
   const pendingDetails = ts.filter((t) => t.employmentStatus === 'ACTIVE' && t.hostelStatus !== 'INACTIVE' && !isComplete(t, config.customFields));
   const incompleteTrainees = ts.filter(
@@ -508,11 +557,16 @@ export default function Dashboard() {
         )}
 
         {W('outing') && (
-          <Card title="Recent Outing & Vacate Activity" noPad>
+          <Card title="Recent Outing, Leave & Permanent Vacate Activity" noPad>
             <Table
-              headers={['Trainee ID', 'Type', 'Date', 'Status']}
-              empty="No outing or vacate records."
-              rows={recentOv.map((r) => [link(r.traineeId), <Badge status={r.type} />, fmtDate(r.date), <Badge status={r.status} />])}
+              headers={['Trainee ID', 'Category', 'Date', 'Status']}
+              empty="No outing, leave, or vacate applications."
+              rows={recentOv.map((r) => [
+                link(r.traineeId),
+                <Badge status={r.type === 'TEMPORARY VACATE' ? 'LEAVE' : r.type} />,
+                fmtDate(r.requestedVacateDate || r.outDate || r.fromDate || r.applicationDate || r.date),
+                <Badge status={getEffectiveApplicationStatus(r)} />,
+              ])}
             />
           </Card>
         )}

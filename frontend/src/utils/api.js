@@ -24,6 +24,25 @@ export function getBaseUrl() {
 
 export const BASE_URL = getBaseUrl();
 
+/**
+ * Resolves the canonical frontend base URL for public QR application links.
+ * Uses VITE_FRONTEND_URL (or backend-configured FRONTEND_URL) first, then current
+ * deployed origin in production without hardcoding localhost URLs.
+ */
+export function getFrontendBaseUrl(configFrontendUrl = '') {
+  const envUrl = (import.meta.env.VITE_FRONTEND_URL || '').trim().replace(/\/+$/, '');
+  if (envUrl) return envUrl;
+
+  const cfgUrl = String(configFrontendUrl || '').trim().replace(/\/+$/, '');
+  if (cfgUrl) return cfgUrl;
+
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin.replace(/\/+$/, '');
+  }
+
+  return 'https://trainee-hostel-management.vercel.app';
+}
+
 export function resolveMediaUrl(src) {
   if (!src || typeof src !== 'string') return '';
   const clean = src.trim();
