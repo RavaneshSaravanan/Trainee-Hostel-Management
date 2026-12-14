@@ -17,36 +17,62 @@ export function isLeaveRecordType(rawType) {
  * and Permanent Vacate applications, preserving compatibility with historical OutingVacate rows.
  */
 export function getEffectiveApplicationStatus(rec, now = new Date()) {
-  if (!rec) return 'PENDING';
-  const type = normalizeApplicationType(rec.type);
+  if (!rec) return 'OUT';
+  const type = normalizeApplicationType(rec.type || rec.movementType);
   const rawStatus = String(rec.status || '').trim().toUpperCase();
   const wf = String(rec.workflowStep || '').trim().toUpperCase();
 
-  if (rawStatus === 'PENDING') return 'PENDING';
-  if (rawStatus === 'REJECTED') return 'REJECTED';
-
   if (type === 'PERMANENT VACATE') {
+    if (rawStatus === 'PENDING') return 'PENDING';
+    if (rawStatus === 'REJECTED') return 'REJECTED';
     if (rawStatus === 'COMPLETED' || wf === 'COMPLETED' || rec.isCompleted) {
       return 'COMPLETED';
     }
     return 'APPROVED';
   }
 
-  if (rawStatus === 'RETURNED' || wf === 'RETURNED' || rec.isCompleted || Boolean(rec.inTime)) {
-    return 'RETURNED';
+  // Outing & Leave movement transactions use OUT / IN workflow
+  if (
+    rawStatus === 'IN' ||
+    rawStatus === 'RETURNED' ||
+    wf === 'IN' ||
+    wf === 'RETURNED' ||
+    rec.isCompleted ||
+    Boolean(rec.inTime) ||
+    Boolean(rec.inDateTime)
+  ) {
+    return 'IN';
   }
 
-  if (rawStatus === 'APPROVED' && wf === 'APPROVED' && !rec.departedAt) {
+  // Preserve historical non-departed legacy records without blocking new scans
+  if (rawStatus === 'REJECTED') return 'REJECTED';
+  if (rawStatus === 'PENDING') return 'PENDING';
+  if (rawStatus === 'APPROVED' && wf === 'APPROVED' && !rec.departedAt && !rec.outDateTime) {
     return 'APPROVED';
   }
 
-  // Active outside / on leave (either new OUTSIDE/ON LEAVE/DEPARTED or legacy APPROVED without workflowStep)
+  return 'OUT';
+}
+
+export function isActiveOutTransaction(rec) {
+  if (!rec) return false;
+  const type = normalizeApplicationType(rec.type || rec.movementType);
+  if (type === 'PERMANENT VACATE') return false;
+  return getEffectiveApplicationStatus(rec) === 'OUT';
+}
+
+export function isOverdueMovement(rec, now = new Date()) {
+  if (!isActiveOutTransaction(rec)) return false;
+  if (rec.expectedReturnDateTime) {
+    const expMs = new Date(rec.expectedReturnDateTime).getTime();
+    if (Number.isFinite(expMs)) return now.getTime() > expMs;
+  }
   const expectedDate = String(
     rec.expectedReturnDate || rec.expectedReturn || rec.toDate || rec.outDate || rec.fromDate || rec.date || ''
   )
     .trim()
     .slice(0, 10);
-  const expectedTime = String(rec.expectedReturnTime || (type === 'OUTING' ? '23:59' : '23:59')).trim();
+  const expectedTime = String(rec.expectedReturnTime || '23:59').trim();
 
   if (expectedDate) {
     const timePart = /^\d{2}:\d{2}$/.test(expectedTime) ? expectedTime : '23:59';
@@ -54,16 +80,18 @@ export function getEffectiveApplicationStatus(rec, now = new Date()) {
     const todayIso = todayStr();
     const expectedMs = Date.parse(targetIso);
     if (Number.isFinite(expectedMs)) {
-      if (now.getTime() > expectedMs) return 'OVERDUE';
-    } else if (todayIso > expectedDate) {
-      return 'OVERDUE';
+      return now.getTime() > expectedMs;
     }
+    return todayIso > expectedDate;
   }
-
-  return type === 'LEAVE' ? 'ON LEAVE' : 'OUTSIDE';
+  return false;
 }
 
 export function isBlockingActiveApplication(rec, now = new Date()) {
+  const type = normalizeApplicationType(rec?.type || rec?.movementType);
   const eff = getEffectiveApplicationStatus(rec, now);
-  return ['PENDING', 'APPROVED', 'OUTSIDE', 'ON LEAVE', 'OVERDUE'].includes(eff);
+  if (type === 'PERMANENT VACATE') {
+    return ['PENDING', 'APPROVED', 'COMPLETED'].includes(eff);
+  }
+  return eff === 'OUT';
 }

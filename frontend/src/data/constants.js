@@ -103,6 +103,8 @@ export const STATUS_COLOR = {
   ACTIVE: 'green',
   'ON LEAVE': 'amber',
   OUTING: 'blue',
+  OUT: 'amber',
+  IN: 'green',
   OUTSIDE: 'blue',
   DEPARTED: 'amber',
   RETURNED: 'green',

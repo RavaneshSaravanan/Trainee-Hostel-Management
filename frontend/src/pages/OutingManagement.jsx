@@ -5,29 +5,22 @@ export default function OutingManagement() {
     <ApplicationManagementBoard
       mode="outing"
       pageTitle="Outing Management"
-      pageSubtitle="Review, approve, and track short trainee outing applications with dedicated Outing QR self-service."
+      pageSubtitle="Track trainee outing OUT / IN movements with automatic QR self-service. No admin approval required."
       apiSlug="outing-applications"
       qrTitle="OUTING QR"
-      qrDescription="Scan this QR code to submit your application."
+      qrDescription="Scan this QR code to mark OUT when leaving and scan the same QR again to mark IN upon return."
       appRoute="/trainee-application/outing"
       qrFilename="outing-qr-code.png"
-      createButtonLabel="Add Outing Application"
+      createButtonLabel="Record Outing (OUT)"
       kpiCards={[
-        { key: 'total', label: 'Total Outing Applications', color: '#5B21B6', icon: 'arrowBox' },
-        { key: 'pending', label: 'Pending Applications', color: '#D97706', icon: 'alert' },
-        { key: 'approved', label: 'Approved Applications', color: '#2563EB', icon: 'checkSquare' },
-        { key: 'rejected', label: 'Rejected Applications', color: '#DC2626', icon: 'x' },
-        { key: 'outside', label: 'Currently Outside', color: '#7C3AED', icon: 'users' },
-        { key: 'returned', label: 'Returned Trainees', color: '#16A34A', icon: 'check' },
-        { key: 'overdue', label: 'Overdue Trainees', color: '#B91C1C', icon: 'alert' },
+        { key: 'total', label: 'Total Outing Records', color: '#5B21B6', icon: 'arrowBox' },
+        { key: 'out', label: 'Currently OUT', color: '#D97706', icon: 'users' },
+        { key: 'in', label: 'Returned IN', color: '#16A34A', icon: 'check' },
+        { key: 'overdue', label: 'Overdue (Still OUT)', color: '#DC2626', icon: 'alert' },
       ]}
       statusOptions={[
-        { value: 'PENDING', label: 'Pending' },
-        { value: 'APPROVED', label: 'Approved' },
-        { value: 'REJECTED', label: 'Rejected' },
-        { value: 'OUTSIDE', label: 'Currently Outside' },
-        { value: 'RETURNED', label: 'Returned' },
-        { value: 'OVERDUE', label: 'Overdue' },
+        { value: 'OUT', label: 'Currently OUT' },
+        { value: 'IN', label: 'Returned IN' },
       ]}
     />
   );

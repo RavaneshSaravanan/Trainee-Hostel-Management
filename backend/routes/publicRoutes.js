@@ -15,9 +15,13 @@ import { Remark } from '../models/Remark.js';
 import { Attendance } from '../models/Attendance.js';
 import { bumpRev } from '../models/Meta.js';
 import { DEFAULT_CONFIG, withDefaults } from '../defaults.js';
-import { nextId, todayStr } from '../utils/dates.js';
+import { currentTimeStr, formatDurationMs, nextId, parseIstDateTime, todayStr } from '../utils/dates.js';
 import { addThreeCalendarMonths } from '../utils/validity.js';
-import { getEffectiveApplicationStatus, isBlockingActiveApplication } from '../utils/applicationStatus.js';
+import {
+  getEffectiveApplicationStatus,
+  isActiveOutTransaction,
+  isBlockingActiveApplication,
+} from '../utils/applicationStatus.js';
 import { calculateDuration, getNextRecordId } from './recordsRoutes.js';
 import {
   sendApprovalRequestEmail,
@@ -953,7 +957,12 @@ router.post('/public/qr/lookup', qrLookupLimiter, async (req, res) => {
 
     const rx = new RegExp(`^${escapeRegex(rawId)}$`, 'i');
     const trainee = await Trainee.findOne({
-      $or: [{ traineeId: rawId.toUpperCase() }, { traineeId: rx }],
+      $or: [
+        { traineeId: rawId.toUpperCase() },
+        { traineeId: rx },
+        { qrId: rawId.toUpperCase() },
+        { qrId: rx },
+      ],
     }).lean();
 
     if (!trainee || trainee.hostelStatus === 'REJECTED' || trainee.approvalStatus === 'REJECTED') {
@@ -1028,12 +1037,21 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
       });
     }
 
+    if (
+      ['leave', 'outing'].includes(formType) &&
+      (trainee.hostelStatus === 'PERMANENT VACATE' || trainee.employmentStatus === 'RESIGNED')
+    ) {
+      return res.status(403).json({
+        error: `Cannot access ${formType === 'leave' ? 'Leave' : 'Outing'} form: Your status is currently ${trainee.hostelStatus || trainee.employmentStatus}.`,
+      });
+    }
+
     const confirmToken = jwt.sign(
       {
         purpose: 'qr-self-service-confirmed',
         confirmed: true,
         sub: String(trainee._id),
-        traineeId: trainee.traineeId,
+        traineeId: trainee.traineeId || trainee.qrId || '',
         formType,
       },
       getSecret(),
@@ -1044,7 +1062,9 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
     let activeOuting = null;
     let activePermanentVacate = null;
     let todayAttendance = null;
+    let modeAction = 'OUT';
     const serverDate = todayStr();
+    const serverTime = currentTimeStr();
     const serverTimestamp = new Date().toISOString();
 
     if (formType === 'leave') {
@@ -1053,16 +1073,21 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
       })
         .sort({ createdAt: -1 })
         .lean();
-      const open = candidates.find((c) => isBlockingActiveApplication(c));
+      const open = candidates.find((c) => isActiveOutTransaction(c));
       if (open) {
+        modeAction = 'IN';
         activeLeave = {
           id: open.id,
-          status: getEffectiveApplicationStatus(open),
+          movementType: 'LEAVE',
+          status: 'OUT',
+          leaveType: open.leaveType || 'Casual Leave',
           outDate: open.outDate || open.fromDate || '',
           outTime: open.outTime || '',
+          outDateTime: open.outDateTime || open.departedAt || null,
           expectedReturnDate: open.expectedReturnDate || open.expectedReturn || '',
+          expectedReturnTime: open.expectedReturnTime || '',
           destination: open.destination || '',
-          reason: open.reason || '',
+          reason: open.reason || open.purpose || '',
         };
       }
     } else if (formType === 'outing') {
@@ -1071,16 +1096,20 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
       })
         .sort({ createdAt: -1 })
         .lean();
-      const open = candidates.find((c) => isBlockingActiveApplication(c));
+      const open = candidates.find((c) => isActiveOutTransaction(c));
       if (open) {
+        modeAction = 'IN';
         activeOuting = {
           id: open.id,
-          status: getEffectiveApplicationStatus(open),
-          outDate: open.outDate || open.date || '',
+          movementType: 'OUTING',
+          status: 'OUT',
+          outDate: open.outDate || open.fromDate || open.date || '',
           outTime: open.outTime || '',
+          outDateTime: open.outDateTime || open.departedAt || null,
           expectedReturnDate: open.expectedReturnDate || open.expectedReturn || '',
           expectedReturnTime: open.expectedReturnTime || '',
           destination: open.destination || '',
+          reason: open.reason || open.purpose || '',
           purpose: open.purpose || open.reason || '',
         };
       }
@@ -1122,11 +1151,14 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
     return res.json({
       ok: true,
       confirmToken,
+      modeAction,
       trainee: {
-        traineeId: trainee.traineeId || '',
+        traineeId: trainee.traineeId || trainee.qrId || '',
         traineeName: trainee.name,
+        mobile: trainee.mobile || '',
         roomNo: trainee.roomNo || '',
         hostel: trainee.hostel || '',
+        department: trainee.custom?.department || trainee.qualification || trainee.designation || '',
         hostelStatus: trainee.hostelStatus || '',
       },
       activeLeave,
@@ -1134,6 +1166,7 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
       activePermanentVacate,
       todayAttendance,
       serverDate,
+      serverTime,
       serverTimestamp,
     });
   } catch (err) {
@@ -1141,7 +1174,134 @@ router.post('/public/qr/confirm', qrLookupLimiter, async (req, res) => {
   }
 });
 
-// 3. Public Leave Application Submission (Stored under OutingVacate with type = 'LEAVE', initial status = 'PENDING')
+async function restoreTraineeHostelStatusAfterQrIn(trainee, closedRecordId) {
+  if (['PERMANENT VACATE', 'RESIGNED', 'REJECTED', 'INACTIVE'].includes(trainee.hostelStatus)) {
+    return trainee.hostelStatus;
+  }
+  const otherDocs = await OutingVacate.find({
+    id: { $ne: closedRecordId },
+    $and: [buildQrIdFilter(trainee), { type: { $in: ['OUTING', 'LEAVE', 'TEMPORARY VACATE'] } }],
+  }).lean();
+  const stillOut = otherDocs.find((d) => isActiveOutTransaction(d));
+  const nextStatus = stillOut ? (stillOut.type === 'OUTING' ? 'OUTING' : 'ON LEAVE') : 'ACTIVE';
+  if (trainee.hostelStatus !== nextStatus) {
+    trainee.hostelStatus = nextStatus;
+    await trainee.save();
+  }
+  return nextStatus;
+}
+
+function computeQrDuration(open, actualInNow, inDate, inTime) {
+  const startDt = open.outDateTime
+    ? new Date(open.outDateTime)
+    : open.departedAt
+    ? new Date(open.departedAt)
+    : parseIstDateTime(open.outDate || open.fromDate || open.date, open.outTime || '00:00');
+  if (startDt && !Number.isNaN(startDt.getTime()) && actualInNow >= startDt) {
+    return formatDurationMs(actualInNow.getTime() - startDt.getTime());
+  }
+  const depDate = open.outDate || open.fromDate || open.date || inDate;
+  const depTime = open.outTime || '00:00';
+  return calculateDuration(depDate, depTime, inDate, inTime);
+}
+
+async function handlePublicQrIn({ req, res, formType, types, label }) {
+  try {
+    const body = req.body || {};
+    const trainee = await verifyQrConfirmToken(body.confirmToken, formType);
+    const remarks = String(body.remarks || '').trim();
+
+    const candidates = await OutingVacate.find({
+      $and: [buildQrIdFilter(trainee), { type: { $in: types } }],
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+    const open = candidates.find((c) => isActiveOutTransaction(c));
+    if (!open) {
+      return res.status(409).json({
+        error: `No active ${label} OUT transaction found. You are already marked as IN.`,
+      });
+    }
+
+    const actualInNow = new Date();
+    const inDate = todayStr();
+    const inTime = currentTimeStr();
+    const duration = computeQrDuration(open, actualInNow, inDate, inTime);
+
+    const updateSet = {
+      inDate,
+      inTime,
+      inDateTime: actualInNow,
+      duration,
+      isCompleted: true,
+      expectedReturn: inDate,
+      status: 'IN',
+      workflowStep: 'IN',
+      returnedBy: `${trainee.name} (QR Self-Service)`,
+      returnedAt: actualInNow,
+      closedBy: `${trainee.name} (QR Self-Service)`,
+    };
+    if (remarks) {
+      updateSet.returnRemarks = remarks;
+      updateSet.remarks = open.remarks ? `${open.remarks}; Return: ${remarks}` : remarks;
+    }
+
+    const updated = await OutingVacate.findOneAndUpdate(
+      { _id: open._id, isCompleted: false },
+      {
+        $set: updateSet,
+        $unset: { activeOutLockKey: 1 },
+        $push: {
+          statusHistory: {
+            status: 'IN',
+            action: 'QR_IN_CONFIRMED',
+            remarks: remarks || `Returned via QR at ${inDate} ${inTime} (${duration})`,
+            updatedBy: trainee.name,
+            updatedAt: actualInNow,
+          },
+        },
+      },
+      { new: true }
+    ).lean();
+
+    if (!updated) {
+      return res.status(409).json({
+        error: `Duplicate IN blocked: ${label} transaction ${open.id} has already been marked IN.`,
+      });
+    }
+
+    const nextTraineeStatus = await restoreTraineeHostelStatusAfterQrIn(trainee, updated.id);
+    await bumpRev();
+
+    return res.json({
+      ok: true,
+      action: 'IN',
+      applicationId: updated.id,
+      message: `${label} return confirmed! Status updated to IN (Inside Hostel).`,
+      record: {
+        id: updated.id,
+        movementType: updated.movementType || (formType === 'leave' ? 'LEAVE' : 'OUTING'),
+        traineeId: updated.traineeId,
+        traineeName: updated.traineeName,
+        roomNo: updated.roomNo || trainee.roomNo || '',
+        outDate: updated.outDate || updated.fromDate || '',
+        outTime: updated.outTime || '',
+        inDate: updated.inDate,
+        inTime: updated.inTime,
+        inDateTime: updated.inDateTime,
+        destination: updated.destination,
+        reason: updated.reason || updated.purpose,
+        duration: updated.duration,
+        status: 'IN',
+        traineeStatus: nextTraineeStatus,
+      },
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ error: err.message });
+  }
+}
+
+// 3. Public Leave OUT Submission (No Approval Required -> immediately OUT)
 router.post('/public/qr/leave', qrSubmitLimiter, async (req, res) => {
   try {
     const body = req.body || {};
@@ -1149,107 +1309,147 @@ router.post('/public/qr/leave', qrSubmitLimiter, async (req, res) => {
 
     if (trainee.hostelStatus === 'PERMANENT VACATE' || trainee.employmentStatus === 'RESIGNED') {
       return res.status(403).json({
-        error: `Cannot submit Leave application: Your status is currently ${trainee.hostelStatus || trainee.employmentStatus}.`,
+        error: `Cannot submit Leave OUT: Your status is currently ${trainee.hostelStatus || trainee.employmentStatus}.`,
       });
     }
 
     const existingCandidates = await OutingVacate.find({
       $and: [buildQrIdFilter(trainee), { type: { $in: ['LEAVE', 'TEMPORARY VACATE'] } }],
     }).lean();
-    const blocking = existingCandidates.find((c) => isBlockingActiveApplication(c));
+    const blocking = existingCandidates.find((c) => isActiveOutTransaction(c));
     if (blocking) {
       return res.status(409).json({
-        error: `Duplicate submission blocked: You already have an active Leave application (${blocking.id} · Status: ${getEffectiveApplicationStatus(blocking)}).`,
+        error: `Duplicate OUT blocked: You already have an active Leave OUT transaction (${blocking.id}). Please scan again to mark IN.`,
         existingApplicationId: blocking.id,
       });
     }
 
-    const outDate = String(body.leaveStartDate || body.outDate || '').trim();
+    const serverDate = todayStr();
+    const serverTime = currentTimeStr();
+    const leaveType = String(body.leaveType || 'Casual Leave').trim() || 'Casual Leave';
+    const outDate = String(body.leaveStartDate || body.outDate || serverDate).trim();
     const expectedReturnDate = String(body.expectedReturnDate || '').trim();
-    const outTime = String(body.departureTime || body.outTime || '').trim();
+    const outTime = String(body.outTime || body.departureTime || serverTime).trim();
     const reason = String(body.reason || '').trim();
     const destination = String(body.destination || body.address || '').trim();
-    const contactNumber = cleanPhoneNumber(body.contactNumber);
+    const contactNumber = cleanPhoneNumber(body.contactNumber) || cleanPhoneNumber(trainee.mobile) || '';
     const remarks = String(body.remarks || '').trim();
 
     if (!outDate) return res.status(400).json({ error: 'Leave Start Date is required.' });
     if (!expectedReturnDate) return res.status(400).json({ error: 'Expected Return Date is required.' });
-    if (!outTime) return res.status(400).json({ error: 'Departure Time is required.' });
+    if (!outTime) return res.status(400).json({ error: 'Out Time is required.' });
     if (expectedReturnDate < outDate) {
       return res.status(400).json({ error: 'Expected Return Date cannot be before Leave Start Date.' });
     }
-    if (!reason || reason.length < 3) return res.status(400).json({ error: 'Reason for Leave is required.' });
-    if (!destination) return res.status(400).json({ error: 'Destination / Address is required.' });
-    if (!contactNumber) {
-      return res.status(400).json({ error: 'Please enter a valid Contact Number (10–15 digits).' });
-    }
+    if (!reason || reason.length < 2) return res.status(400).json({ error: 'Reason for Leave is required.' });
+    if (!destination) return res.status(400).json({ error: 'Going To / Address is required.' });
 
-    const appDate = todayStr();
+    const actualNow = new Date();
+    const outDateTime =
+      outDate === serverDate ? actualNow : parseIstDateTime(outDate, outTime) || actualNow;
+    const expectedReturnDateTime = parseIstDateTime(expectedReturnDate, String(body.expectedReturnTime || '23:59').trim());
+    const department = trainee.custom?.department || trainee.qualification || trainee.designation || '';
     const id = await getNextRecordId(OutingVacate, 'LV');
+
     const record = await OutingVacate.create({
       id,
-      traineeId: trainee.traineeId || '',
+      traineeId: trainee.traineeId || trainee.qrId || '',
       qrId: trainee.qrId || '',
       traineeName: trainee.name,
+      mobile: trainee.mobile || contactNumber || '',
       hostel: trainee.hostel || '',
       roomNo: trainee.roomNo || '',
+      department,
       type: 'LEAVE',
+      movementType: 'LEAVE',
+      leaveType,
       purpose: reason,
       reason,
       destination,
       contactNumber,
-      applicationDate: appDate,
+      applicationDate: serverDate,
       outDate,
       outTime,
+      outDateTime,
       expectedReturnDate,
       expectedReturn: expectedReturnDate,
       expectedReturnTime: String(body.expectedReturnTime || '').trim(),
+      expectedReturnDateTime,
       inDate: '',
       inTime: '',
+      inDateTime: null,
       duration: '',
       isCompleted: false,
-      date: appDate,
+      date: serverDate,
       fromDate: outDate,
-      status: 'PENDING',
-      workflowStep: 'PENDING',
+      status: 'OUT',
+      workflowStep: 'OUT',
+      activeOutLockKey: `${trainee._id}:LEAVE`,
+      departedBy: `${trainee.name} (QR Self-Service)`,
+      departedAt: actualNow,
       remarks,
       statusHistory: [
         {
-          status: 'PENDING',
-          action: 'SUBMITTED',
-          remarks: `Leave application submitted via QR (${destination})`,
+          status: 'OUT',
+          action: 'QR_OUT_RECORDED',
+          remarks: `Leave OUT recorded via QR (${leaveType} · ${destination})`,
           updatedBy: trainee.name,
-          updatedAt: new Date(),
+          updatedAt: actualNow,
         },
       ],
       submissionSource: 'QR_SELF_SERVICE',
-      recordedBy: `${trainee.name} (QR Application)`,
+      recordedBy: `${trainee.name} (QR Self-Service)`,
     });
 
+    trainee.hostelStatus = 'ON LEAVE';
+    await trainee.save();
     await bumpRev();
 
     return res.status(201).json({
       ok: true,
+      action: 'OUT',
       applicationId: record.id,
-      message: `Leave application ${record.id} submitted successfully and is pending admin approval.`,
+      message: `Leave OUT recorded successfully (${record.id}). Your movement status is now OUT.`,
       record: {
         id: record.id,
+        movementType: 'LEAVE',
+        leaveType: record.leaveType,
         traineeId: record.traineeId,
         traineeName: record.traineeName,
-        applicationDate: record.applicationDate,
+        mobile: record.mobile,
+        roomNo: record.roomNo,
+        department: record.department,
         outDate: record.outDate,
-        expectedReturnDate: record.expectedReturnDate,
         outTime: record.outTime,
+        outDateTime: record.outDateTime,
+        expectedReturnDate: record.expectedReturnDate,
         destination: record.destination,
-        status: record.status,
+        reason: record.reason,
+        status: 'OUT',
       },
     });
   } catch (err) {
+    if (err.code === 11000 && err.keyPattern?.activeOutLockKey) {
+      return res.status(409).json({
+        error: 'Duplicate OUT blocked: You already have an active Leave OUT transaction.',
+      });
+    }
     return res.status(err.status || 500).json({ error: err.message });
   }
 });
 
-// 4. Public Outing Application Submission (Stored under OutingVacate with type = 'OUTING', initial status = 'PENDING')
+// 3B. Public Leave IN Confirmation (Second Scan)
+router.post('/public/qr/leave/in', qrSubmitLimiter, (req, res) =>
+  handlePublicQrIn({
+    req,
+    res,
+    formType: 'leave',
+    types: ['LEAVE', 'TEMPORARY VACATE'],
+    label: 'Leave',
+  })
+);
+
+// 4. Public Outing OUT Submission (No Approval Required -> immediately OUT)
 router.post('/public/qr/outing', qrSubmitLimiter, async (req, res) => {
   try {
     const body = req.body || {};
@@ -1257,112 +1457,150 @@ router.post('/public/qr/outing', qrSubmitLimiter, async (req, res) => {
 
     if (trainee.hostelStatus === 'PERMANENT VACATE' || trainee.employmentStatus === 'RESIGNED') {
       return res.status(403).json({
-        error: `Cannot submit Outing application: Your status is currently ${trainee.hostelStatus || trainee.employmentStatus}.`,
+        error: `Cannot submit Outing OUT: Your status is currently ${trainee.hostelStatus || trainee.employmentStatus}.`,
       });
     }
 
     const existingCandidates = await OutingVacate.find({
       $and: [buildQrIdFilter(trainee), { type: 'OUTING' }],
     }).lean();
-    const blocking = existingCandidates.find((c) => isBlockingActiveApplication(c));
+    const blocking = existingCandidates.find((c) => isActiveOutTransaction(c));
     if (blocking) {
       return res.status(409).json({
-        error: `Duplicate submission blocked: You already have an active Outing application (${blocking.id} · Status: ${getEffectiveApplicationStatus(blocking)}).`,
+        error: `Duplicate OUT blocked: You already have an active Outing OUT transaction (${blocking.id}). Please scan again to mark IN.`,
         existingApplicationId: blocking.id,
       });
     }
 
-    const outDate = String(body.outingDate || body.outDate || '').trim();
-    const outTime = String(body.departureTime || body.outTime || '').trim();
-    const expectedReturnDate = String(body.expectedReturnDate || '').trim();
+    const serverDate = todayStr();
+    const serverTime = currentTimeStr();
+    const outDate = String(body.outingDate || body.outDate || serverDate).trim();
+    const outTime = String(body.outTime || body.departureTime || serverTime).trim();
+    const expectedReturnDate = String(body.expectedReturnDate || outDate).trim();
     const expectedReturnTime = String(body.expectedReturnTime || '').trim();
     const destination = String(body.destination || '').trim();
     const purpose = String(body.purpose || body.reason || '').trim();
-    const contactNumber = cleanPhoneNumber(body.contactNumber);
+    const contactNumber = cleanPhoneNumber(body.contactNumber) || cleanPhoneNumber(trainee.mobile) || '';
     const remarks = String(body.remarks || '').trim();
 
     if (!outDate || !outTime) {
-      return res.status(400).json({ error: 'Outing Date and Departure Time are required.' });
+      return res.status(400).json({ error: 'Out Date and Out Time are required.' });
     }
-    if (!expectedReturnDate || !expectedReturnTime) {
-      return res.status(400).json({ error: 'Expected Return Date and Expected Return Time are required.' });
+    if (!expectedReturnDate) {
+      return res.status(400).json({ error: 'Expected Return Date is required.' });
     }
-    const startDt = new Date(`${outDate}T${outTime}`);
-    const endDt = new Date(`${expectedReturnDate}T${expectedReturnTime}`);
-    if (isNaN(startDt.getTime()) || isNaN(endDt.getTime()) || endDt < startDt) {
-      return res.status(400).json({ error: 'Expected Return Date and Time cannot be before Departure Date and Time.' });
+    if (expectedReturnDate < outDate) {
+      return res.status(400).json({ error: 'Expected Return Date cannot be before Out Date.' });
     }
-    if (!destination) return res.status(400).json({ error: 'Destination is required.' });
-    if (!purpose || purpose.length < 3) return res.status(400).json({ error: 'Purpose of Outing is required.' });
-    if (!contactNumber) {
-      return res.status(400).json({ error: 'Please enter a valid Contact Number (10–15 digits).' });
+    if (expectedReturnDate === outDate && expectedReturnTime && expectedReturnTime < outTime) {
+      return res.status(400).json({ error: 'Expected Return Time cannot be before Out Time.' });
     }
+    if (!destination) return res.status(400).json({ error: 'Destination / Going To is required.' });
+    if (!purpose || purpose.length < 2) return res.status(400).json({ error: 'Reason for Outing is required.' });
 
-    const appDate = todayStr();
+    const actualNow = new Date();
+    const outDateTime =
+      outDate === serverDate ? actualNow : parseIstDateTime(outDate, outTime) || actualNow;
+    const expectedReturnDateTime = parseIstDateTime(expectedReturnDate, expectedReturnTime || '23:59');
+    const department = trainee.custom?.department || trainee.qualification || trainee.designation || '';
     const id = await getNextRecordId(OutingVacate, 'OUT');
+
     const record = await OutingVacate.create({
       id,
-      traineeId: trainee.traineeId || '',
+      traineeId: trainee.traineeId || trainee.qrId || '',
       qrId: trainee.qrId || '',
       traineeName: trainee.name,
+      mobile: trainee.mobile || contactNumber || '',
       hostel: trainee.hostel || '',
       roomNo: trainee.roomNo || '',
+      department,
       type: 'OUTING',
+      movementType: 'OUTING',
       purpose,
       reason: purpose,
       destination,
       contactNumber,
-      applicationDate: appDate,
+      applicationDate: serverDate,
       outDate,
       outTime,
+      outDateTime,
       expectedReturnDate,
       expectedReturn: expectedReturnDate,
       expectedReturnTime,
+      expectedReturnDateTime,
       inDate: '',
       inTime: '',
+      inDateTime: null,
       duration: '',
       isCompleted: false,
-      date: appDate,
+      date: serverDate,
       fromDate: outDate,
-      status: 'PENDING',
-      workflowStep: 'PENDING',
+      status: 'OUT',
+      workflowStep: 'OUT',
+      activeOutLockKey: `${trainee._id}:OUTING`,
+      departedBy: `${trainee.name} (QR Self-Service)`,
+      departedAt: actualNow,
       remarks,
       statusHistory: [
         {
-          status: 'PENDING',
-          action: 'SUBMITTED',
-          remarks: `Outing application submitted via QR (${destination})`,
+          status: 'OUT',
+          action: 'QR_OUT_RECORDED',
+          remarks: `Outing OUT recorded via QR (${destination})`,
           updatedBy: trainee.name,
-          updatedAt: new Date(),
+          updatedAt: actualNow,
         },
       ],
       submissionSource: 'QR_SELF_SERVICE',
-      recordedBy: `${trainee.name} (QR Application)`,
+      recordedBy: `${trainee.name} (QR Self-Service)`,
     });
 
+    trainee.hostelStatus = 'OUTING';
+    await trainee.save();
     await bumpRev();
 
     return res.status(201).json({
       ok: true,
+      action: 'OUT',
       applicationId: record.id,
-      message: `Outing application ${record.id} submitted successfully and is pending admin approval.`,
+      message: `Outing OUT recorded successfully (${record.id}). Your movement status is now OUT.`,
       record: {
         id: record.id,
+        movementType: 'OUTING',
         traineeId: record.traineeId,
         traineeName: record.traineeName,
-        applicationDate: record.applicationDate,
+        mobile: record.mobile,
+        roomNo: record.roomNo,
+        department: record.department,
         outDate: record.outDate,
         outTime: record.outTime,
+        outDateTime: record.outDateTime,
         expectedReturnDate: record.expectedReturnDate,
         expectedReturnTime: record.expectedReturnTime,
         destination: record.destination,
-        status: record.status,
+        reason: record.reason,
+        status: 'OUT',
       },
     });
   } catch (err) {
+    if (err.code === 11000 && err.keyPattern?.activeOutLockKey) {
+      return res.status(409).json({
+        error: 'Duplicate OUT blocked: You already have an active Outing OUT transaction.',
+      });
+    }
     return res.status(err.status || 500).json({ error: err.message });
   }
 });
+
+// 4A. Public Outing IN Confirmation (Second Scan)
+router.post('/public/qr/outing/in', qrSubmitLimiter, (req, res) =>
+  handlePublicQrIn({
+    req,
+    res,
+    formType: 'outing',
+    types: ['OUTING'],
+    label: 'Outing',
+  })
+);
 
 // 4B. Public Permanent Vacate Application Submission
 router.post('/public/qr/permanent-vacate', qrSubmitLimiter, async (req, res) => {

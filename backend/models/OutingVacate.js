@@ -19,7 +19,10 @@ const outingVacateSchema = new mongoose.Schema(
     traineeName: { type: String, default: '' },
     hostel: { type: String, default: '' },
     roomNo: { type: String, default: '' },
+    mobile: { type: String, default: '' },
+    department: { type: String, default: '' },
     type: { type: String, default: 'OUTING', index: true }, // OUTING | LEAVE | TEMPORARY VACATE (legacy) | PERMANENT VACATE
+    movementType: { type: String, default: '', index: true }, // OUTING | LEAVE
     leaveType: { type: String, default: '' },
     purpose: { type: String, default: '' },
     reason: { type: String, default: '' },
@@ -29,19 +32,23 @@ const outingVacateSchema = new mongoose.Schema(
     applicationDate: { type: String, default: '' },
     outDate: { type: String, default: '' },
     outTime: { type: String, default: '' },
+    outDateTime: { type: Date, default: null, index: true },
     expectedReturnDate: { type: String, default: '' },
     expectedReturnTime: { type: String, default: '' },
+    expectedReturnDateTime: { type: Date, default: null },
     requestedVacateDate: { type: String, default: '' },
     actualVacateDate: { type: String, default: '' },
     inDate: { type: String, default: '' },
     inTime: { type: String, default: '' },
+    inDateTime: { type: Date, default: null },
     duration: { type: String, default: '' },
     isCompleted: { type: Boolean, default: false, index: true },
     date: { type: String, default: '' },
     fromDate: { type: String, default: '' },
     expectedReturn: { type: String, default: '' },
-    status: { type: String, default: 'APPROVED', index: true }, // PENDING | APPROVED | REJECTED | OUTSIDE | ON LEAVE | RETURNED | COMPLETED
-    workflowStep: { type: String, default: '' }, // PENDING | APPROVED | REJECTED | DEPARTED | RETURNED | COMPLETED
+    status: { type: String, default: 'OUT', index: true }, // OUT | IN | (legacy: PENDING | APPROVED | REJECTED | OUTSIDE | ON LEAVE | RETURNED | COMPLETED)
+    workflowStep: { type: String, default: '' }, // OUT | IN | (legacy: PENDING | APPROVED | REJECTED | DEPARTED | RETURNED | COMPLETED)
+    activeOutLockKey: { type: String }, // "<traineeMongoId>:<OUTING|LEAVE>" while active OUT; unset on IN to enforce DB-level uniqueness of active OUT
     remarks: { type: String, default: '' },
     returnRemarks: { type: String, default: '' },
     rejectionReason: { type: String, default: '' },
@@ -64,7 +71,17 @@ const outingVacateSchema = new mongoose.Schema(
 );
 
 outingVacateSchema.index({ type: 1, status: 1 });
+outingVacateSchema.index({ movementType: 1, status: 1 });
 outingVacateSchema.index({ traineeId: 1, type: 1 });
 outingVacateSchema.index({ outDate: -1 });
+outingVacateSchema.index(
+  { activeOutLockKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      activeOutLockKey: { $type: 'string', $gt: '' },
+    },
+  }
+);
 
 export const OutingVacate = mongoose.model('OutingVacate', outingVacateSchema);

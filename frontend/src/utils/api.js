@@ -30,14 +30,24 @@ export const BASE_URL = getBaseUrl();
  * deployed origin in production without hardcoding localhost URLs.
  */
 export function getFrontendBaseUrl(configFrontendUrl = '') {
+  const isLocal = (u) => /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(String(u || '').trim());
+  const windowOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin.replace(/\/+$/, '')
+      : '';
+
   const envUrl = (import.meta.env.VITE_FRONTEND_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl) return envUrl;
+  if (envUrl && (!windowOrigin || isLocal(windowOrigin) || !isLocal(envUrl))) {
+    return envUrl;
+  }
 
   const cfgUrl = String(configFrontendUrl || '').trim().replace(/\/+$/, '');
-  if (cfgUrl) return cfgUrl;
+  if (cfgUrl && (!windowOrigin || isLocal(windowOrigin) || !isLocal(cfgUrl))) {
+    return cfgUrl;
+  }
 
-  if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin.replace(/\/+$/, '');
+  if (windowOrigin) {
+    return windowOrigin;
   }
 
   return 'https://trainee-hostel-management.vercel.app';

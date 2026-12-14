@@ -2,11 +2,46 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useStore } from '../store.jsx';
 import { Badge, Card, Icon, Modal, Table, formData } from './ui.jsx';
 import QrSelfServiceCard from './QrSelfServiceCard.jsx';
-import { currentTimeStr, fmtDate, todayStr } from '../utils/dates.js';
+import { calculateDuration, currentTimeStr, fmtDate, todayStr } from '../utils/dates.js';
 import { api } from '../utils/api.js';
-import { getEffectiveApplicationStatus } from '../utils/applicationStatus.js';
+import { getEffectiveApplicationStatus, isOverdueMovement } from '../utils/applicationStatus.js';
 
 const PAGE_SIZE = 20;
+const LEAVE_TYPES = [
+  'Casual Leave',
+  'Sick Leave',
+  'Home / Personal Leave',
+  'Emergency Leave',
+  'Official / Training Leave',
+  'Other',
+];
+
+function formatDateTimeCell(dateVal, timeVal) {
+  if (!dateVal && !timeVal) return '—';
+  const d = dateVal ? fmtDate(dateVal) : '';
+  return [d, timeVal].filter(Boolean).join(' ') || '—';
+}
+
+function computeElapsedOutside(rec) {
+  const outDate = rec.outDate || rec.fromDate || rec.date || '';
+  const outTime = rec.outTime || '';
+  if (rec.outDateTime) {
+    const ms = Date.now() - new Date(rec.outDateTime).getTime();
+    if (Number.isFinite(ms) && ms >= 0) {
+      const mins = Math.floor(ms / 60000);
+      if (mins < 60) return `${mins} min${mins === 1 ? '' : 's'}`;
+      const hrs = Math.floor(mins / 60);
+      const rem = mins % 60;
+      if (hrs < 24) return rem > 0 ? `${hrs} hr${hrs > 1 ? 's' : ''} ${rem} min${rem > 1 ? 's' : ''}` : `${hrs} hr${hrs > 1 ? 's' : ''}`;
+      const days = Math.floor(hrs / 24);
+      return `${days} day${days > 1 ? 's' : ''} ${hrs % 24} hr${hrs % 24 === 1 ? '' : 's'}`;
+    }
+  }
+  if (outDate && outTime) {
+    return calculateDuration(outDate, outTime, todayStr(), currentTimeStr());
+  }
+  return '';
+}
 
 export default function ApplicationManagementBoard({
   mode, // 'outing' | 'leave' | 'permanent-vacate'
@@ -28,6 +63,8 @@ export default function ApplicationManagementBoard({
   const [stats, setStats] = useState({});
   const [loading, setLoading] = useState(true);
   const [q, setQ] = useState('');
+  const [traineeIdFilter, setTraineeIdFilter] = useState(filterTraineeId);
+  const [traineeNameFilter, setTraineeNameFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -36,7 +73,6 @@ export default function ApplicationManagementBoard({
   const [viewRec, setViewRec] = useState(null);
   const [approveRec, setApproveRec] = useState(null);
   const [rejectRec, setRejectRec] = useState(null);
-  const [departRec, setDepartRec] = useState(null);
   const [returnRec, setReturnRec] = useState(null);
   const [finalizeRec, setFinalizeRec] = useState(null);
   const [actualDateRec, setActualDateRec] = useState(null);
@@ -46,15 +82,21 @@ export default function ApplicationManagementBoard({
 
   const isPermanentVacate = mode === 'permanent-vacate';
 
+  useEffect(() => {
+    setTraineeIdFilter(filterTraineeId);
+  }, [filterTraineeId]);
+
   const fetchApplications = useCallback(async () => {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
-      if (q.trim()) qs.set('q', q.trim());
+      if (isPermanentVacate && q.trim()) qs.set('q', q.trim());
+      if (traineeIdFilter.trim()) qs.set('traineeId', traineeIdFilter.trim());
+      if (!isPermanentVacate && traineeNameFilter.trim()) qs.set('traineeName', traineeNameFilter.trim());
       if (statusFilter) qs.set('status', statusFilter);
       if (fromDate) qs.set('from', fromDate);
       if (toDate) qs.set('to', toDate);
-      if (filterTraineeId) qs.set('traineeId', filterTraineeId);
+
       const res = await api(`/api/${apiSlug}?${qs.toString()}`);
       if (res && res.ok) {
         setRecords(Array.isArray(res.records) ? res.records : []);
@@ -68,14 +110,49 @@ export default function ApplicationManagementBoard({
           : mode === 'permanent-vacate'
           ? ['PERMANENT VACATE']
           : ['OUTING'];
-      const fallback = (db.outingVacate || [])
+      const traineeMap = new Map();
+      (db.trainees || []).forEach((tr) => {
+        if (tr.traineeId) traineeMap.set(String(tr.traineeId).toUpperCase(), tr);
+        if (tr.qrId) traineeMap.set(String(tr.qrId).toUpperCase(), tr);
+      });
+      const decorated = (db.outingVacate || [])
         .filter((r) => matchTypes.includes(r.type))
-        .map((r) => ({ ...r, effectiveStatus: getEffectiveApplicationStatus(r) }));
-      setRecords(fallback);
+        .map((r) => {
+          const tr =
+            traineeMap.get(String(r.traineeId || '').toUpperCase()) ||
+            traineeMap.get(String(r.qrId || '').toUpperCase());
+          return {
+            ...r,
+            roomNo: r.roomNo || tr?.roomNo || '',
+            hostel: r.hostel || tr?.hostel || '',
+            effectiveStatus: getEffectiveApplicationStatus(r),
+            isOverdue: isOverdueMovement(r),
+          };
+        });
+
+      const tidLc = traineeIdFilter.trim().toLowerCase();
+      const nameLc = traineeNameFilter.trim().toLowerCase();
+      const qLc = q.trim().toLowerCase();
+      const filtered = decorated.filter((rec) => {
+        if (tidLc && !String(rec.traineeId || '').toLowerCase().includes(tidLc) && !String(rec.qrId || '').toLowerCase().includes(tidLc)) {
+          return false;
+        }
+        if (nameLc && !String(rec.traineeName || '').toLowerCase().includes(nameLc)) return false;
+        if (statusFilter && rec.effectiveStatus !== statusFilter) return false;
+        if (isPermanentVacate && qLc) {
+          const hay = [rec.id, rec.traineeId, rec.traineeName, rec.destination, rec.reason].map((v) => String(v || '').toLowerCase());
+          if (!hay.some((v) => v.includes(qLc))) return false;
+        }
+        const dateVal = String(rec.requestedVacateDate || rec.outDate || rec.fromDate || rec.applicationDate || rec.date || '').slice(0, 10);
+        if (fromDate && (!dateVal || dateVal < fromDate)) return false;
+        if (toDate && (!dateVal || dateVal > toDate)) return false;
+        return true;
+      });
+      setRecords(filtered);
     } finally {
       setLoading(false);
     }
-  }, [apiSlug, mode, q, statusFilter, fromDate, toDate, filterTraineeId, db.outingVacate]);
+  }, [apiSlug, mode, isPermanentVacate, q, traineeIdFilter, traineeNameFilter, statusFilter, fromDate, toDate, db.outingVacate, db.trainees]);
 
   useEffect(() => {
     fetchApplications();
@@ -83,7 +160,7 @@ export default function ApplicationManagementBoard({
 
   useEffect(() => {
     setPage(1);
-  }, [q, statusFilter, fromDate, toDate, filterTraineeId]);
+  }, [q, traineeIdFilter, traineeNameFilter, statusFilter, fromDate, toDate, filterTraineeId]);
 
   const totalPages = Math.max(1, Math.ceil(records.length / PAGE_SIZE));
   const pagedRecords = useMemo(() => {
@@ -110,94 +187,159 @@ export default function ApplicationManagementBoard({
   const rows = pagedRecords.map((rec) => {
     const st = rec.effectiveStatus || getEffectiveApplicationStatus(rec);
     const tid = rec.traineeId || rec.qrId || '—';
-    const appDate = rec.applicationDate || rec.date || '';
-    const reqDate = rec.requestedVacateDate || rec.outDate || rec.fromDate || '';
-    const retCell = isPermanentVacate
-      ? rec.actualVacateDate
-        ? fmtDate(rec.actualVacateDate)
-        : '—'
-      : rec.inDate
-      ? `${fmtDate(rec.inDate)}${rec.inTime ? ` ${rec.inTime}` : ''}`
-      : rec.expectedReturnDate || rec.expectedReturn
-      ? `Exp: ${fmtDate(rec.expectedReturnDate || rec.expectedReturn)}${rec.expectedReturnTime ? ` ${rec.expectedReturnTime}` : ''}`
-      : rec.expectedReturnTime || '—';
+
+    if (isPermanentVacate) {
+      const appDate = rec.applicationDate || rec.date || '';
+      const reqDate = rec.requestedVacateDate || rec.outDate || rec.fromDate || '';
+      const retCell = rec.actualVacateDate ? fmtDate(rec.actualVacateDate) : '—';
+
+      return [
+        <strong>{rec.id || '—'}</strong>,
+        tid !== '—' ? (
+          <a
+            className="link"
+            onClick={() => navigate(mode, { traineeId: tid })}
+            title={`Filter ${pageTitle} by ${tid}`}
+          >
+            {tid}
+          </a>
+        ) : (
+          '—'
+        ),
+        <strong>{rec.traineeName || '—'}</strong>,
+        appDate ? fmtDate(appDate) : '—',
+        reqDate ? fmtDate(reqDate) : '—',
+        retCell,
+        <Badge status={st} />,
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-ghost btn-xs" onClick={() => setViewRec(rec)}>
+            <Icon name="eye" size={13} /> View
+          </button>
+          {st === 'PENDING' && (
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={() => setApproveRec(rec)}
+            >
+              <Icon name="check" size={13} /> Approve
+            </button>
+          )}
+          {['PENDING', 'APPROVED'].includes(st) && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              style={{ color: '#dc2626' }}
+              onClick={() => setRejectRec(rec)}
+            >
+              <Icon name="x" size={13} /> Reject
+            </button>
+          )}
+          {st === 'APPROVED' && (
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              onClick={() => setFinalizeRec(rec)}
+            >
+              <Icon name="check" size={13} /> Confirm Final Vacate
+            </button>
+          )}
+          {['APPROVED', 'COMPLETED'].includes(st) && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              onClick={() => setActualDateRec(rec)}
+              title="Update Actual Vacate Date"
+            >
+              <Icon name="calendar" size={13} /> Actual Date
+            </button>
+          )}
+          {isSuper && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-xs"
+              style={{ color: '#ef4444' }}
+              onClick={() => setDeleteRec(rec)}
+              title="Delete record (Super Admin only)"
+            >
+              <Icon name="trash" size={13} />
+            </button>
+          )}
+        </div>,
+      ];
+    }
+
+    // OUTING & LEAVE MOVEMENT ROWS (No Approve / Reject buttons)
+    const outDate = rec.outDate || rec.fromDate || rec.date || '';
+    const outTime = rec.outTime || '';
+    const inDate = rec.inDate || '';
+    const inTime = rec.inTime || '';
+    const roomDisplay = rec.roomNo ? (rec.hostel ? `${rec.hostel} · ${rec.roomNo}` : rec.roomNo) : '—';
+    const expRet = rec.expectedReturnDate || rec.expectedReturn || '';
+    const isOverdue = Boolean(rec.isOverdue || isOverdueMovement(rec));
+    const totalDuration =
+      st === 'IN'
+        ? rec.duration || (outDate && outTime && inDate && inTime ? calculateDuration(outDate, outTime, inDate, inTime) : '—')
+        : st === 'OUT'
+        ? `${rec.liveDuration || computeElapsedOutside(rec) || 'Active'} (outside)`
+        : '—';
 
     return [
-      <strong>{rec.id || '—'}</strong>,
       tid !== '—' ? (
         <a
           className="link"
           onClick={() => navigate(mode, { traineeId: tid })}
           title={`Filter ${pageTitle} by ${tid}`}
         >
-          {tid}
+          <strong>{tid}</strong>
         </a>
       ) : (
         '—'
       ),
       <strong>{rec.traineeName || '—'}</strong>,
-      appDate ? fmtDate(appDate) : '—',
-      reqDate ? `${fmtDate(reqDate)}${!isPermanentVacate && rec.outTime ? ` ${rec.outTime}` : ''}` : '—',
-      retCell,
-      <Badge status={st} />,
+      roomDisplay,
+      rec.destination || '—',
+      <div>
+        {mode === 'leave' && rec.leaveType && (
+          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--purple-700, #5B21B6)', marginBottom: 2 }}>
+            {rec.leaveType}
+          </div>
+        )}
+        <div>{rec.reason || rec.purpose || '—'}</div>
+      </div>,
+      <div>
+        <div>{formatDateTimeCell(outDate, outTime)}</div>
+        {expRet && (
+          <div className="muted" style={{ fontSize: 11 }}>
+            Exp: {fmtDate(expRet)}{rec.expectedReturnTime ? ` ${rec.expectedReturnTime}` : ''}
+          </div>
+        )}
+      </div>,
+      inDate ? formatDateTimeCell(inDate, inTime) : <span className="muted">—</span>,
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'flex-start' }}>
+        <Badge status={st} />
+        {st === 'OUT' && (
+          <span style={{ fontSize: 11, color: isOverdue ? '#dc2626' : '#92400e', fontWeight: 600 }}>
+            {isOverdue ? 'Currently outside · Overdue' : 'Currently outside'}
+          </span>
+        )}
+        {st === 'IN' && (
+          <span style={{ fontSize: 11, color: '#15803d', fontWeight: 600 }}>
+            Returned to hostel
+          </span>
+        )}
+      </div>,
+      <span style={{ fontWeight: st === 'IN' ? 600 : 500 }}>{totalDuration}</span>,
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         <button type="button" className="btn btn-ghost btn-xs" onClick={() => setViewRec(rec)}>
           <Icon name="eye" size={13} /> View
         </button>
-        {st === 'PENDING' && (
-          <button
-            type="button"
-            className="btn btn-primary btn-xs"
-            onClick={() => setApproveRec(rec)}
-          >
-            <Icon name="check" size={13} /> Approve
-          </button>
-        )}
-        {['PENDING', 'APPROVED'].includes(st) && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
-            style={{ color: '#dc2626' }}
-            onClick={() => setRejectRec(rec)}
-          >
-            <Icon name="x" size={13} /> Reject
-          </button>
-        )}
-        {!isPermanentVacate && st === 'APPROVED' && (
-          <button
-            type="button"
-            className="btn btn-primary btn-xs"
-            onClick={() => setDepartRec(rec)}
-          >
-            Mark Departed
-          </button>
-        )}
-        {!isPermanentVacate && ['OUTSIDE', 'ON LEAVE', 'OVERDUE'].includes(st) && (
+        {st === 'OUT' && (
           <button
             type="button"
             className="btn btn-primary btn-xs"
             onClick={() => setReturnRec(rec)}
           >
-            <Icon name="check" size={13} /> Mark Returned
-          </button>
-        )}
-        {isPermanentVacate && st === 'APPROVED' && (
-          <button
-            type="button"
-            className="btn btn-primary btn-xs"
-            onClick={() => setFinalizeRec(rec)}
-          >
-            <Icon name="check" size={13} /> Confirm Final Vacate
-          </button>
-        )}
-        {isPermanentVacate && ['APPROVED', 'COMPLETED'].includes(st) && (
-          <button
-            type="button"
-            className="btn btn-ghost btn-xs"
-            onClick={() => setActualDateRec(rec)}
-            title="Update Actual Vacate Date"
-          >
-            <Icon name="calendar" size={13} /> Actual Date
+            <Icon name="check" size={13} /> Mark IN
           </button>
         )}
         {isSuper && (
@@ -214,6 +356,10 @@ export default function ApplicationManagementBoard({
       </div>,
     ];
   });
+
+  const hasFilters = Boolean(
+    (isPermanentVacate && q) || traineeIdFilter || traineeNameFilter || statusFilter || fromDate || toDate || filterTraineeId
+  );
 
   return (
     <>
@@ -277,12 +423,29 @@ export default function ApplicationManagementBoard({
       {/* Search & Filters Bar */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="filter-bar">
-          <input
-            className="input"
-            placeholder="Search by Application ID, Trainee ID, or Trainee Name…"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-          />
+          {isPermanentVacate ? (
+            <input
+              className="input"
+              placeholder="Search by Application ID, Trainee ID, or Trainee Name…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          ) : (
+            <>
+              <input
+                className="input"
+                placeholder="Filter by Trainee ID…"
+                value={traineeIdFilter}
+                onChange={(e) => setTraineeIdFilter(e.target.value)}
+              />
+              <input
+                className="input"
+                placeholder="Filter by Trainee Name…"
+                value={traineeNameFilter}
+                onChange={(e) => setTraineeNameFilter(e.target.value)}
+              />
+            </>
+          )}
           <select className="input" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
             <option value="">All Statuses</option>
             {statusOptions.map((o) => (
@@ -291,12 +454,14 @@ export default function ApplicationManagementBoard({
           </select>
           <input className="input" type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} title="From date" />
           <input className="input" type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} title="To date" />
-          {(q || statusFilter || fromDate || toDate || filterTraineeId) && (
+          {hasFilters && (
             <button
               type="button"
               className="btn btn-ghost"
               onClick={() => {
                 setQ('');
+                setTraineeIdFilter('');
+                setTraineeNameFilter('');
                 setStatusFilter('');
                 setFromDate('');
                 setToDate('');
@@ -309,24 +474,39 @@ export default function ApplicationManagementBoard({
         </div>
       </div>
 
-      {/* Applications Table */}
+      {/* Records Table */}
       <Card noPad>
         {loading && records.length === 0 ? (
           <div style={{ padding: 24, textAlign: 'center' }} className="muted">
-            Loading applications…
+            Loading records…
           </div>
         ) : (
           <Table
-            headers={[
-              'Application ID',
-              'Trainee ID',
-              'Trainee Name',
-              'Application Date',
-              isPermanentVacate ? 'Requested Vacate Date' : 'Requested Date',
-              isPermanentVacate ? 'Actual Vacate Date' : 'Return Date',
-              'Status',
-              'Actions',
-            ]}
+            headers={
+              isPermanentVacate
+                ? [
+                    'Application ID',
+                    'Trainee ID',
+                    'Trainee Name',
+                    'Application Date',
+                    'Requested Vacate Date',
+                    'Actual Vacate Date',
+                    'Status',
+                    'Actions',
+                  ]
+                : [
+                    'Trainee ID',
+                    'Trainee Name',
+                    'Room Number',
+                    'Destination',
+                    'Reason',
+                    'OUT Date & Time',
+                    'IN Date & Time',
+                    'Current Status',
+                    'Total Duration Outside',
+                    'Actions',
+                  ]
+            }
             rows={rows}
             empty={`No ${pageTitle.toLowerCase()} records found matching the active filters.`}
           />
@@ -349,45 +529,52 @@ export default function ApplicationManagementBoard({
         </div>
       )}
 
-      {/* VIEW APPLICATION DETAILS MODAL */}
+      {/* VIEW DETAILS MODAL */}
       {viewRec && (
-        <Modal title={`Application Details — ${viewRec.id}`} onClose={() => setViewRec(null)}>
+        <Modal title={`Movement Record — ${viewRec.id}`} onClose={() => setViewRec(null)}>
           <div className="info-grid" style={{ marginBottom: 14 }}>
             <div className="info-item"><div className="info-k">Trainee Name</div><div className="info-v">{viewRec.traineeName || '—'}</div></div>
             <div className="info-item"><div className="info-k">Trainee ID</div><div className="info-v">{viewRec.traineeId || viewRec.qrId || '—'}</div></div>
-            <div className="info-item"><div className="info-k">Hostel & Room</div><div className="info-v">{viewRec.hostel || '—'} {viewRec.roomNo ? `(Rm ${viewRec.roomNo})` : ''}</div></div>
-            <div className="info-item"><div className="info-k">Current Status</div><div className="info-v"><Badge status={viewRec.effectiveStatus || getEffectiveApplicationStatus(viewRec)} /></div></div>
-            <div className="info-item"><div className="info-k">Application Date</div><div className="info-v">{fmtDate(viewRec.applicationDate || viewRec.date)}</div></div>
-            <div className="info-item"><div className="info-k">Contact Number</div><div className="info-v">{viewRec.contactNumber || '—'}</div></div>
+            <div className="info-item"><div className="info-k">Hostel &amp; Room</div><div className="info-v">{viewRec.hostel || '—'} {viewRec.roomNo ? `(Rm ${viewRec.roomNo})` : ''}</div></div>
+            <div className="info-item">
+              <div className="info-k">Current Status</div>
+              <div className="info-v"><Badge status={viewRec.effectiveStatus || getEffectiveApplicationStatus(viewRec)} /></div>
+            </div>
+            <div className="info-item"><div className="info-k">Mobile Number</div><div className="info-v">{viewRec.mobile || viewRec.contactNumber || '—'}</div></div>
+            {viewRec.department && <div className="info-item"><div className="info-k">Department</div><div className="info-v">{viewRec.department}</div></div>}
 
             {isPermanentVacate ? (
               <>
+                <div className="info-item"><div className="info-k">Application Date</div><div className="info-v">{fmtDate(viewRec.applicationDate || viewRec.date)}</div></div>
                 <div className="info-item"><div className="info-k">Requested Vacate Date</div><div className="info-v">{fmtDate(viewRec.requestedVacateDate || viewRec.outDate || viewRec.fromDate)}</div></div>
                 <div className="info-item"><div className="info-k">Actual Vacate Date</div><div className="info-v">{viewRec.actualVacateDate ? fmtDate(viewRec.actualVacateDate) : 'Pending Finalization'}</div></div>
                 <div className="info-item" style={{ gridColumn: '1 / -1' }}><div className="info-k">Forwarding Address</div><div className="info-v">{viewRec.forwardingAddress || viewRec.destination || '—'}</div></div>
               </>
             ) : (
               <>
-                <div className="info-item"><div className="info-k">{mode === 'leave' ? 'Leave Start Date & Time' : 'Outing Date & Time'}</div><div className="info-v">{fmtDate(viewRec.outDate || viewRec.fromDate)} {viewRec.outTime || ''}</div></div>
-                <div className="info-item"><div className="info-k">Expected Return</div><div className="info-v">{fmtDate(viewRec.expectedReturnDate || viewRec.expectedReturn)} {viewRec.expectedReturnTime || ''}</div></div>
-                <div className="info-item"><div className="info-k">{mode === 'leave' ? 'Destination / Address' : 'Destination'}</div><div className="info-v">{viewRec.destination || '—'}</div></div>
-                <div className="info-item"><div className="info-k">Actual Return</div><div className="info-v">{viewRec.inDate ? `${fmtDate(viewRec.inDate)} ${viewRec.inTime || ''}` : 'Not Returned Yet'}</div></div>
-                {viewRec.duration && <div className="info-item"><div className="info-k">Duration</div><div className="info-v">{viewRec.duration}</div></div>}
+                {mode === 'leave' && viewRec.leaveType && (
+                  <div className="info-item"><div className="info-k">Leave Type</div><div className="info-v">{viewRec.leaveType}</div></div>
+                )}
+                <div className="info-item"><div className="info-k">OUT Date &amp; Time</div><div className="info-v">{formatDateTimeCell(viewRec.outDate || viewRec.fromDate, viewRec.outTime)}</div></div>
+                <div className="info-item"><div className="info-k">Expected Return</div><div className="info-v">{formatDateTimeCell(viewRec.expectedReturnDate || viewRec.expectedReturn, viewRec.expectedReturnTime)}</div></div>
+                <div className="info-item"><div className="info-k">{mode === 'leave' ? 'Going To / Address' : 'Destination'}</div><div className="info-v">{viewRec.destination || '—'}</div></div>
+                <div className="info-item"><div className="info-k">IN Date &amp; Time</div><div className="info-v">{viewRec.inDate ? formatDateTimeCell(viewRec.inDate, viewRec.inTime) : 'Currently Outside'}</div></div>
+                <div className="info-item"><div className="info-k">Total Duration Outside</div><div className="info-v">{viewRec.duration || viewRec.liveDuration || '—'}</div></div>
               </>
             )}
-            <div className="info-item" style={{ gridColumn: '1 / -1' }}><div className="info-k">{mode === 'outing' ? 'Purpose of Outing' : 'Reason'}</div><div className="info-v">{viewRec.purpose || viewRec.reason || '—'}</div></div>
+            <div className="info-item" style={{ gridColumn: '1 / -1' }}><div className="info-k">Reason</div><div className="info-v">{viewRec.reason || viewRec.purpose || '—'}</div></div>
             {viewRec.remarks && <div className="info-item" style={{ gridColumn: '1 / -1' }}><div className="info-k">Remarks</div><div className="info-v">{viewRec.remarks}</div></div>}
-            {viewRec.approvedBy && (
+            {isPermanentVacate && viewRec.approvedBy && (
               <div className="info-item"><div className="info-k">Approved By</div><div className="info-v">{viewRec.approvedBy} {viewRec.approvedAt ? `· ${fmtDate(viewRec.approvedAt)}` : ''}</div></div>
             )}
-            {viewRec.rejectedBy && (
+            {isPermanentVacate && viewRec.rejectedBy && (
               <div className="info-item"><div className="info-k">Rejected By</div><div className="info-v">{viewRec.rejectedBy} · {viewRec.rejectionReason || ''}</div></div>
             )}
           </div>
 
           {Array.isArray(viewRec.statusHistory) && viewRec.statusHistory.length > 0 && (
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-              <div className="field-label" style={{ marginBottom: 6 }}>Status History</div>
+              <div className="field-label" style={{ marginBottom: 6 }}>Transaction History</div>
               <div style={{ maxHeight: 160, overflowY: 'auto', fontSize: 12.5 }}>
                 {viewRec.statusHistory.map((h, i) => (
                   <div key={i} style={{ padding: '5px 0', borderBottom: '1px dashed var(--border)' }}>
@@ -401,8 +588,8 @@ export default function ApplicationManagementBoard({
         </Modal>
       )}
 
-      {/* APPROVE CONFIRMATION MODAL */}
-      {approveRec && (
+      {/* APPROVE / REJECT MODALS — ONLY FOR PERMANENT VACATE */}
+      {isPermanentVacate && approveRec && (
         <Modal
           title={`Approve Application — ${approveRec.id}`}
           onClose={() => setApproveRec(null)}
@@ -422,8 +609,7 @@ export default function ApplicationManagementBoard({
         </Modal>
       )}
 
-      {/* REJECT MODAL */}
-      {rejectRec && (
+      {isPermanentVacate && rejectRec && (
         <Modal
           title={`Reject Application — ${rejectRec.id}`}
           onClose={() => setRejectRec(null)}
@@ -443,40 +629,12 @@ export default function ApplicationManagementBoard({
         </Modal>
       )}
 
-      {/* MARK DEPARTED MODAL */}
-      {departRec && !isPermanentVacate && (
-        <Modal
-          title={`Mark as Departed — ${departRec.traineeName}`}
-          onClose={() => setDepartRec(null)}
-          submitLabel={actionBusy ? 'Updating…' : 'Confirm Departure'}
-          submitDisabled={actionBusy}
-          onSubmit={async (e) => {
-            const d = formData(e);
-            const ok = await handleAction(`/api/${apiSlug}/${encodeURIComponent(departRec.id)}/depart`, 'PATCH', d);
-            if (ok) setDepartRec(null);
-          }}
-        >
-          <div className="two-col">
-            <div>
-              <label className="field-label">Departure Date *</label>
-              <input className="input" type="date" name="outDate" defaultValue={departRec.outDate || todayStr()} required />
-            </div>
-            <div>
-              <label className="field-label">Departure Time *</label>
-              <input className="input" type="time" name="outTime" defaultValue={departRec.outTime || currentTimeStr()} required />
-            </div>
-          </div>
-          <label className="field-label" style={{ marginTop: 12 }}>Departure Remarks (Optional)</label>
-          <input className="input" name="remarks" placeholder="Gate check notes…" />
-        </Modal>
-      )}
-
-      {/* MARK RETURNED MODAL */}
+      {/* MARK IN (RETURNED) MODAL — OUTING & LEAVE */}
       {returnRec && !isPermanentVacate && (
         <Modal
-          title={`Mark as Returned — ${returnRec.traineeName}`}
+          title={`Confirm Return (IN) — ${returnRec.traineeName}`}
           onClose={() => setReturnRec(null)}
-          submitLabel={actionBusy ? 'Updating…' : 'Confirm Return'}
+          submitLabel={actionBusy ? 'Updating…' : 'Confirm IN'}
           submitDisabled={actionBusy}
           onSubmit={async (e) => {
             const d = formData(e);
@@ -486,11 +644,11 @@ export default function ApplicationManagementBoard({
         >
           <div className="two-col">
             <div>
-              <label className="field-label">Actual Return Date *</label>
+              <label className="field-label">IN Date *</label>
               <input className="input" type="date" name="inDate" min={returnRec.outDate || returnRec.fromDate || undefined} defaultValue={todayStr()} required />
             </div>
             <div>
-              <label className="field-label">Actual Return Time *</label>
+              <label className="field-label">IN Time *</label>
               <input className="input" type="time" name="inTime" defaultValue={currentTimeStr()} required />
             </div>
           </div>
@@ -555,9 +713,9 @@ export default function ApplicationManagementBoard({
       {/* ADMIN CREATE MODAL */}
       {showCreate && (
         <Modal
-          title={createButtonLabel || 'New Application'}
+          title={createButtonLabel || 'New Record'}
           onClose={() => setShowCreate(false)}
-          submitLabel={actionBusy ? 'Saving…' : 'Create Application'}
+          submitLabel={actionBusy ? 'Saving…' : isPermanentVacate ? 'Create Application' : 'Record OUT'}
           submitDisabled={actionBusy}
           onSubmit={async (e) => {
             const d = formData(e);
@@ -588,16 +746,28 @@ export default function ApplicationManagementBoard({
               <input className="input" name="reason" required />
               <label className="field-label" style={{ marginTop: 12 }}>Forwarding Address *</label>
               <input className="input" name="forwardingAddress" required />
+              <label className="field-label" style={{ marginTop: 12 }}>Contact Number *</label>
+              <input className="input" name="contactNumber" required />
             </>
           ) : (
             <>
+              {mode === 'leave' && (
+                <>
+                  <label className="field-label" style={{ marginTop: 12 }}>Leave Type *</label>
+                  <select className="input" name="leaveType" defaultValue="Casual Leave" required>
+                    {LEAVE_TYPES.map((lt) => (
+                      <option key={lt} value={lt}>{lt}</option>
+                    ))}
+                  </select>
+                </>
+              )}
               <div className="two-col" style={{ marginTop: 12 }}>
                 <div>
-                  <label className="field-label">{mode === 'leave' ? 'Leave Start Date *' : 'Outing Date *'}</label>
+                  <label className="field-label">{mode === 'leave' ? 'Leave Start Date *' : 'Out Date *'}</label>
                   <input className="input" type="date" name="outDate" defaultValue={todayStr()} required />
                 </div>
                 <div>
-                  <label className="field-label">Departure Time *</label>
+                  <label className="field-label">Out Time *</label>
                   <input className="input" type="time" name="outTime" defaultValue={currentTimeStr()} required />
                 </div>
               </div>
@@ -608,17 +778,17 @@ export default function ApplicationManagementBoard({
                 </div>
                 <div>
                   <label className="field-label">Expected Return Time</label>
-                  <input className="input" type="time" name="expectedReturnTime" defaultValue="20:00" />
+                  <input className="input" type="time" name="expectedReturnTime" />
                 </div>
               </div>
-              <label className="field-label" style={{ marginTop: 12 }}>{mode === 'leave' ? 'Destination / Address *' : 'Destination *'}</label>
+              <label className="field-label" style={{ marginTop: 12 }}>{mode === 'leave' ? 'Going To / Address *' : 'Destination / Going To *'}</label>
               <input className="input" name="destination" required />
-              <label className="field-label" style={{ marginTop: 12 }}>{mode === 'leave' ? 'Reason for Leave *' : 'Purpose of Outing *'}</label>
+              <label className="field-label" style={{ marginTop: 12 }}>{mode === 'leave' ? 'Reason for Leave *' : 'Reason for Outing *'}</label>
               <input className="input" name="purpose" required />
+              <label className="field-label" style={{ marginTop: 12 }}>Contact Number (Optional if on profile)</label>
+              <input className="input" name="contactNumber" />
             </>
           )}
-          <label className="field-label" style={{ marginTop: 12 }}>Contact Number *</label>
-          <input className="input" name="contactNumber" required />
           <label className="field-label" style={{ marginTop: 12 }}>Additional Remarks (Optional)</label>
           <input className="input" name="remarks" />
         </Modal>

@@ -5,29 +5,22 @@ export default function LeaveManagement() {
     <ApplicationManagementBoard
       mode="leave"
       pageTitle="Leave Management"
-      pageSubtitle="Manage trainee leave applications, approvals, departures, and returns with dedicated Leave QR self-service."
+      pageSubtitle="Track trainee leave OUT / IN movements with automatic QR self-service. No admin approval required."
       apiSlug="leave-applications"
       qrTitle="LEAVE QR"
-      qrDescription="Scan this QR code to submit your application."
+      qrDescription="Scan this QR code to mark OUT when starting leave and scan the same QR again to mark IN upon return."
       appRoute="/trainee-application/leave"
       qrFilename="leave-qr-code.png"
-      createButtonLabel="Add Leave Application"
+      createButtonLabel="Record Leave (OUT)"
       kpiCards={[
-        { key: 'total', label: 'Total Leave Applications', color: '#5B21B6', icon: 'calendarX' },
-        { key: 'pending', label: 'Pending Applications', color: '#D97706', icon: 'alert' },
-        { key: 'approved', label: 'Approved Applications', color: '#2563EB', icon: 'checkSquare' },
-        { key: 'rejected', label: 'Rejected Applications', color: '#DC2626', icon: 'x' },
-        { key: 'onLeave', label: 'Currently on Leave', color: '#7C3AED', icon: 'users' },
-        { key: 'returned', label: 'Returned Trainees', color: '#16A34A', icon: 'check' },
-        { key: 'overdue', label: 'Overdue Trainees', color: '#B91C1C', icon: 'alert' },
+        { key: 'total', label: 'Total Leave Records', color: '#5B21B6', icon: 'calendarX' },
+        { key: 'out', label: 'Currently OUT', color: '#D97706', icon: 'users' },
+        { key: 'in', label: 'Returned IN', color: '#16A34A', icon: 'check' },
+        { key: 'overdue', label: 'Overdue (Still OUT)', color: '#DC2626', icon: 'alert' },
       ]}
       statusOptions={[
-        { value: 'PENDING', label: 'Pending' },
-        { value: 'APPROVED', label: 'Approved' },
-        { value: 'REJECTED', label: 'Rejected' },
-        { value: 'ON LEAVE', label: 'On Leave' },
-        { value: 'RETURNED', label: 'Returned' },
-        { value: 'OVERDUE', label: 'Overdue' },
+        { value: 'OUT', label: 'Currently OUT' },
+        { value: 'IN', label: 'Returned IN' },
       ]}
     />
   );
