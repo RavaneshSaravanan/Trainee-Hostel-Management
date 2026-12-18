@@ -1,6 +1,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import crypto from 'node:crypto';
 import { Trainee } from '../models/Trainee.js';
 import { Hostel } from '../models/Hostel.js';
@@ -12,6 +13,7 @@ import { auth, requireSuper, requireTraineePermission } from '../middleware/auth
 import { nextId, todayStr } from '../utils/dates.js';
 import { addThreeCalendarMonths } from '../utils/validity.js';
 import { encryptAadhaar, maskAadhaar, hashAadhaar } from '../utils/encryption.js';
+import { computeProfileCompletion } from '../utils/profileValidation.js';
 import {
   isValidEmail,
   isValidMobile,
@@ -833,52 +835,77 @@ router.get('/trainees/bulk-report/:batchId/:type', auth, requireSuper, async (re
 });
 
 // ---------------- 5. Warden Partial Records & Completion Workflow ----------------
-function sanitizeIncompleteTrainee(t) {
+function sanitizeIncompleteTrainee(t, customFields = []) {
   if (!t) return null;
   const doc = typeof t.toObject === 'function' ? t.toObject() : { ...t };
+  const completion = computeProfileCompletion(doc, customFields);
+  const idForPhoto = doc.traineeId || doc.qrId || doc.hostelId || '';
+  const hasPhoto = Boolean(doc.photo || doc.photoDriveId || doc.photoDriveUrl);
+
   delete doc.aadharEncrypted;
   delete doc.aadharHash;
   delete doc.passwordHash;
   if (doc.aadharMasked) doc.aadhar = doc.aadharMasked;
+  doc.photo = hasPhoto && idForPhoto ? `/api/public/photo/${encodeURIComponent(idForPhoto)}` : '';
+
+  doc.missingFields = completion.missingFields;
+  doc.totalRequiredFields = completion.totalRequiredFields;
+  doc.completedFields = completion.completedFields;
+  doc.pendingFieldsCount = completion.pendingFieldsCount;
+  doc.completionPercentage = completion.completionPercentage;
+  doc.profileStatus = completion.profileStatus;
+  doc.department = doc.custom?.department || doc.qualification || doc.designation || '';
   return doc;
+}
+
+async function fetchDynamicIncompleteTrainees(user) {
+  const isSuper = user?.roleId === 'superadmin' || user?.roleId === 'admin';
+  const query = {
+    hostelStatus: { $nin: ['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'] },
+    approvalStatus: { $ne: 'REJECTED' },
+  };
+
+  if (!isSuper && Array.isArray(user?.assignedHostels) && user.assignedHostels.length > 0) {
+    query.$and = [
+      {
+        $or: [
+          { hostel: { $in: user.assignedHostels } },
+          { hostel: '' },
+          { hostel: { $exists: false } },
+        ],
+      },
+    ];
+  }
+
+  const [configDoc, rawList] = await Promise.all([
+    Config.findOne({ key: 'main' }).lean(),
+    Trainee.find(query).sort({ createdAt: -1 }).lean(),
+  ]);
+  const customFields = configDoc?.customFields || [];
+
+  const enriched = rawList
+    .map((t) => sanitizeIncompleteTrainee(t, customFields))
+    .filter(
+      (t) =>
+        t.pendingFieldsCount > 0 ||
+        !t.roomNo ||
+        ['INCOMPLETE', 'PENDING_DETAILS', 'PARTIAL'].includes(t.completionStatus)
+    );
+
+  return enriched;
 }
 
 router.get('/warden/incomplete-trainees', auth, requireTraineePermission('incomplete'), async (req, res) => {
   try {
-    const u = req.user;
-    const isSuper = u.roleId === 'superadmin' || u.roleId === 'admin';
-
-    const query = {
-      hostelStatus: { $nin: ['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'] },
-      approvalStatus: { $ne: 'REJECTED' },
-      $or: [
-        { completionStatus: { $in: ['INCOMPLETE', 'PENDING_DETAILS', 'PARTIAL'] } },
-        { missingFields: { $exists: true, $not: { $size: 0 } } },
-        { roomNo: { $in: ['', null] } },
-        { roomNo: { $exists: false } },
-      ],
-    };
-
-    if (!isSuper && Array.isArray(u.assignedHostels) && u.assignedHostels.length > 0) {
-      query.$and = [
-        {
-          $or: [
-            { hostel: { $in: u.assignedHostels } },
-            { hostel: '' },
-            { hostel: { $exists: false } },
-          ],
-        },
-      ];
-    }
-
-    const rawList = await Trainee.find(query).sort({ createdAt: -1 }).lean();
-    const list = rawList.map(sanitizeIncompleteTrainee);
+    const list = await fetchDynamicIncompleteTrainees(req.user);
 
     const totalIncomplete = list.length;
-    const missingDetailsCount = list.filter((t) => Array.isArray(t.missingFields) && t.missingFields.length > 0).length;
-    const pendingRoomAllocation = list.filter((t) => !t.roomNo || t.roomAllocationStatus === 'PENDING' || t.roomAllocationStatus === 'UNALLOCATED').length;
+    const missingDetailsCount = list.filter((t) => t.pendingFieldsCount > 0).length;
+    const pendingRoomAllocation = list.filter(
+      (t) => !t.roomNo || t.roomAllocationStatus === 'PENDING' || t.roomAllocationStatus === 'UNALLOCATED'
+    ).length;
     const readyForFinalization = list.filter(
-      (t) => (!t.missingFields || t.missingFields.length === 0) && (!t.roomNo || t.roomAllocationStatus !== 'ALLOCATED')
+      (t) => t.pendingFieldsCount === 0 && (!t.roomNo || t.roomAllocationStatus !== 'ALLOCATED')
     ).length;
 
     return res.json({
@@ -901,6 +928,142 @@ router.get('/warden/incomplete-trainees', auth, requireTraineePermission('incomp
     return res.status(500).json({ error: err.message });
   }
 });
+
+// ---------------- 5B. Pending Profile Details Excel (.xlsx) Export ----------------
+async function handleIncompleteTraineesExcelExport(req, res) {
+  try {
+    const allIncomplete = await fetchDynamicIncompleteTrainees(req.user);
+    const exportList = allIncomplete.filter((t) => t.pendingFieldsCount > 0);
+
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'Apollo Tyres Ltd - Trainee Hostel Management';
+    workbook.created = new Date();
+
+    const sheet = workbook.addWorksheet('Pending Profile Details');
+
+    const headers = [
+      'S.No',
+      'Trainee ID',
+      'Trainee Name',
+      'Mobile Number',
+      'Department',
+      'Hostel Name',
+      'Room Number',
+      'Total Required Fields',
+      'Completed Fields',
+      'Pending Fields Count',
+      'Pending Details',
+      'Profile Completion Percentage',
+      'Profile Status',
+    ];
+
+    const headerRow = sheet.addRow(headers);
+    headerRow.height = 28;
+    headerRow.eachCell((cell) => {
+      cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF3B0F63' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FF2E1065' } },
+        left: { style: 'thin', color: { argb: 'FF2E1065' } },
+        bottom: { style: 'medium', color: { argb: 'FF2E1065' } },
+        right: { style: 'thin', color: { argb: 'FF2E1065' } },
+      };
+    });
+
+    exportList.forEach((t, idx) => {
+      const pendingText = (t.missingFields || []).join(', ');
+      const rowValues = [
+        idx + 1,
+        t.traineeId || t.qrId || '—',
+        t.name || '—',
+        t.mobile || '—',
+        t.department || t.qualification || t.designation || '—',
+        t.hostel || 'Unallocated',
+        t.roomNo || 'Unallocated',
+        t.totalRequiredFields,
+        t.completedFields,
+        t.pendingFieldsCount,
+        pendingText,
+        `${t.completionPercentage}%`,
+        t.profileStatus || 'Incomplete',
+      ];
+
+      const row = sheet.addRow(rowValues);
+      row.height = Math.max(22, Math.ceil(pendingText.length / 45) * 16 + 8);
+
+      row.eachCell((cell, colNumber) => {
+        cell.font = { name: 'Calibri', size: 10.5, color: { argb: 'FF1F2430' } };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          left: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+          right: { style: 'thin', color: { argb: 'FFE2E8F0' } },
+        };
+
+        const isCenter = [1, 2, 7, 8, 9, 10, 12, 13].includes(colNumber);
+        cell.alignment = {
+          vertical: 'middle',
+          horizontal: isCenter ? 'center' : 'left',
+          wrapText: colNumber === 11,
+        };
+
+        // Highlight Pending Fields Count & Pending Details for easy identification
+        if (colNumber === 10 || colNumber === 11) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF9A3412' } };
+        } else if (colNumber === 13) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+          cell.font = { name: 'Calibri', size: 10.5, bold: true, color: { argb: 'FF991B1B' } };
+        } else if (idx % 2 === 1) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFAF8FF' } };
+        }
+      });
+    });
+
+    // Enable Excel auto-filters across header + data rows
+    sheet.autoFilter = {
+      from: { row: 1, column: 1 },
+      to: { row: Math.max(1, exportList.length + 1), column: headers.length },
+    };
+
+    // Freeze header row
+    sheet.views = [{ state: 'frozen', ySplit: 1 }];
+
+    // Auto-adjust column widths based on header and row values
+    sheet.columns.forEach((col, colIdx) => {
+      let maxLen = String(headers[colIdx] || '').length;
+      col.eachCell({ includeEmpty: false }, (cell) => {
+        const val = cell.value == null ? '' : String(cell.value);
+        maxLen = Math.max(maxLen, val.length);
+      });
+      const minW = colIdx === 0 ? 7 : colIdx === 10 ? 34 : 13;
+      const maxW = colIdx === 10 ? 60 : 32;
+      col.width = Math.min(maxW, Math.max(minW, maxLen + 4));
+    });
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    const dateStamp = todayStr();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="pending-profile-details-${dateStamp}.xlsx"`);
+    return res.send(Buffer.from(buffer));
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to export pending profile details: ' + err.message });
+  }
+}
+
+router.get(
+  '/warden/incomplete-trainees/export',
+  auth,
+  requireTraineePermission('incomplete', 'all'),
+  handleIncompleteTraineesExcelExport
+);
+router.get(
+  '/trainees/incomplete/export',
+  auth,
+  requireTraineePermission('incomplete', 'all'),
+  handleIncompleteTraineesExcelExport
+);
 
 // ---------------- 6. Warden Complete & Finalize Trainee Details ----------------
 router.put('/warden/complete-trainee/:traineeId', auth, requireTraineePermission('incomplete'), async (req, res) => {

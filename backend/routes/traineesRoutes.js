@@ -1,6 +1,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { Trainee } from '../models/Trainee.js';
+import { Config } from '../models/Config.js';
 import { Role } from '../models/Role.js';
 import { Attendance } from '../models/Attendance.js';
 import { Leave } from '../models/Leave.js';
@@ -26,6 +27,7 @@ import {
   hashAadhaar,
 } from '../utils/encryption.js';
 import { addThreeCalendarMonths } from '../utils/validity.js';
+import { computeProfileCompletion } from '../utils/profileValidation.js';
 
 const router = express.Router();
 
@@ -341,15 +343,17 @@ router.put('/trainees/:id', auth, requireTraineePermission('all', 'incomplete'),
       updatedFieldsList.push('joiningDate', 'freeStayExpiryDate');
     }
 
-    // Evaluate missing fields resolution
-    const requiredCheck = ['name', 'mobile', 'dob', 'gender', 'joiningDate', 'guardianName', 'guardianContact'];
-    const stillMissing = requiredCheck.filter((f) => !trainee[f] || String(trainee[f]).trim() === '');
-    trainee.missingFields = stillMissing;
-    if (stillMissing.length === 0 && trainee.roomNo) {
+    // Evaluate missing fields resolution dynamically using profile validation logic
+    const cfgDoc = await Config.findOne({ key: 'main' }).lean();
+    const completion = computeProfileCompletion(trainee, cfgDoc?.customFields || []);
+    trainee.missingFields = completion.missingFields;
+    if (completion.missingFields.length === 0 && trainee.roomNo) {
       trainee.completionStatus = 'COMPLETE';
       if (trainee.hostelStatus === 'PENDING REVIEW') {
         trainee.hostelStatus = 'ACTIVE';
       }
+    } else if (completion.missingFields.length > 0 && trainee.completionStatus === 'COMPLETE') {
+      trainee.completionStatus = 'INCOMPLETE';
     }
 
     // 6. Audit trail

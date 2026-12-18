@@ -7,7 +7,7 @@ import { ApproveModal, ChangeRoomModal, RoomOccupantsModal } from '../components
 import VerticalIdCard from '../components/VerticalIdCard.jsx';
 import { fmtDate } from '../utils/dates.js';
 import { occupantsOf } from '../utils/summary.js';
-import { isComplete, missingDetails } from '../utils/details.js';
+import { computeProfileCompletion, isComplete, missingDetails } from '../utils/details.js';
 import { classifyTrainee } from '../utils/validity.js';
 import { matchesTraineeIdOrMobile } from '../utils/traineeSearch.js';
 import SearchableStateSelect from '../components/SearchableStateSelect.jsx';
@@ -361,13 +361,14 @@ function Rooms() {
 
 
 /* ---------------- Warden Partial Trainee Completion View ---------------- */
-function isIncompleteTraineeRecord(t) {
+function isIncompleteTraineeRecord(t, customFields = []) {
   if (!t) return false;
   if (['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus)) return false;
   if (t.approvalStatus === 'REJECTED') return false;
+  const completion = computeProfileCompletion(t, customFields);
   return (
+    completion.pendingFieldsCount > 0 ||
     ['PARTIAL', 'INCOMPLETE', 'PENDING_DETAILS'].includes(t.completionStatus) ||
-    (Array.isArray(t.missingFields) && t.missingFields.length > 0) ||
     !t.roomNo
   );
 }
@@ -670,37 +671,63 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
 }
 
 function IncompleteDetails() {
-  const { db, refreshState } = useStore();
+  const { db, config, refreshState, notify, navigate, canTraineeSub } = useStore();
   const [data, setData] = useState({ trainees: [], summary: {} });
   const [loading, setLoading] = useState(true);
+  const [downloadingExcel, setDownloadingExcel] = useState(false);
   const [completingTrainee, setCompletingTrainee] = useState(null);
   const [q, setQ] = useState('');
+  const canOpenProfile = canTraineeSub('all');
+
+  const enrichTrainee = (t) => {
+    const completion = computeProfileCompletion(t, config.customFields);
+    return {
+      ...t,
+      missingFields: completion.missingFields,
+      totalRequiredFields: completion.totalRequiredFields,
+      completedFields: completion.completedFields,
+      pendingFieldsCount: completion.pendingFieldsCount,
+      completionPercentage: completion.completionPercentage,
+      profileStatus: completion.profileStatus,
+      department: t.department || t.custom?.department || t.qualification || t.designation || '',
+    };
+  };
 
   const fetchIncomplete = async () => {
     setLoading(true);
     try {
       const res = await api('/api/warden/incomplete-trainees');
-      const list = res.trainees || res.incompleteTrainees || [];
+      const rawList = res.trainees || res.incompleteTrainees || [];
+      const list = rawList.map(enrichTrainee);
       const rawSummary = res.summary || res.metrics || {};
       setData({
         trainees: list,
         summary: {
           totalIncomplete: rawSummary.totalIncomplete ?? list.length,
-          missingDetailsCount: rawSummary.missingDetailsCount ?? list.filter((t) => Array.isArray(t.missingFields) && t.missingFields.length > 0).length,
-          pendingRoomCount: rawSummary.pendingRoomCount ?? rawSummary.pendingRoomAllocation ?? list.filter((t) => !t.roomNo).length,
-          readyForFinalizationCount: rawSummary.readyForFinalizationCount ?? rawSummary.readyForFinalization ?? list.filter((t) => (!t.missingFields || t.missingFields.length === 0) && !t.roomNo).length,
+          missingDetailsCount:
+            rawSummary.missingDetailsCount ?? list.filter((t) => t.pendingFieldsCount > 0).length,
+          pendingRoomCount:
+            rawSummary.pendingRoomCount ??
+            rawSummary.pendingRoomAllocation ??
+            list.filter((t) => !t.roomNo).length,
+          readyForFinalizationCount:
+            rawSummary.readyForFinalizationCount ??
+            rawSummary.readyForFinalization ??
+            list.filter((t) => t.pendingFieldsCount === 0 && !t.roomNo).length,
         },
       });
     } catch (err) {
-      // Fallback to local store filtering
-      const list = db.trainees.filter(isIncompleteTraineeRecord);
+      // Fallback to local store filtering with dynamic profile validation
+      const list = db.trainees
+        .filter((t) => isIncompleteTraineeRecord(t, config.customFields))
+        .map(enrichTrainee);
       setData({
         trainees: list,
         summary: {
           totalIncomplete: list.length,
-          missingDetailsCount: list.filter((t) => t.missingFields?.length > 0).length,
+          missingDetailsCount: list.filter((t) => t.pendingFieldsCount > 0).length,
           pendingRoomCount: list.filter((t) => !t.roomNo).length,
-          readyForFinalizationCount: list.filter((t) => (!t.missingFields || t.missingFields.length === 0) && !t.roomNo).length,
+          readyForFinalizationCount: list.filter((t) => t.pendingFieldsCount === 0 && !t.roomNo).length,
         },
       });
     } finally {
@@ -710,13 +737,42 @@ function IncompleteDetails() {
 
   useEffect(() => {
     fetchIncomplete();
-  }, [db.trainees]);
+  }, [db.trainees, config.customFields]);
 
   const handleCompleted = async () => {
     if (refreshState) {
       await refreshState();
     }
     await fetchIncomplete();
+  };
+
+  const handleDownloadExcel = async () => {
+    if (downloadingExcel) return;
+    try {
+      setDownloadingExcel(true);
+      const token = getToken();
+      const res = await fetch(`${BASE_URL}/api/warden/incomplete-trainees/export`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Excel export failed with status ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pending-profile-details-${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      notify('Pending profile details Excel (.xlsx) downloaded successfully.');
+    } catch (err) {
+      notify(err.message || 'Failed to download pending profile details Excel.');
+    } finally {
+      setDownloadingExcel(false);
+    }
   };
 
   const { summary = {}, trainees = [] } = data;
@@ -730,18 +786,40 @@ function IncompleteDetails() {
       )
     : trainees;
 
+  const totalIncompleteProfiles = summary.missingDetailsCount ?? trainees.filter((t) => t.pendingFieldsCount > 0).length;
+
   return (
     <>
-      <div className="kpi-grid" style={{ marginBottom: 16 }}>
-        <div className="card kpi-card" style={{ borderLeft: '4px solid #ea580c' }}>
-          <div className="kpi-label" style={{ color: '#ea580c' }}>Incomplete Trainees</div>
-          <div className="kpi-value" style={{ color: '#ea580c' }}>{summary.totalIncomplete || trainees.length}</div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>Awaiting warden completion</div>
+      <div className="page-head" style={{ marginBottom: 14 }}>
+        <div>
+          <div style={{ fontWeight: 800, fontSize: 17, color: 'var(--purple-900, #3B0F63)' }}>
+            Pending Profile Details ({totalIncompleteProfiles} Incomplete Profile{totalIncompleteProfiles === 1 ? '' : 's'})
+          </div>
+          <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
+            Dynamically calculated missing profile details and pending room allocations. Updates automatically when profiles are saved.
+          </div>
         </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={handleDownloadExcel}
+          disabled={downloadingExcel}
+          title="Download all incomplete trainee profiles with exact missing fields in Excel (.xlsx)"
+        >
+          <Icon name="download" size={16} /> {downloadingExcel ? 'Generating Excel…' : 'Download Excel'}
+        </button>
+      </div>
+
+      <div className="kpi-grid" style={{ marginBottom: 16 }}>
         <div className="card kpi-card" style={{ borderLeft: '4px solid #dc2626' }}>
-          <div className="kpi-label" style={{ color: '#dc2626' }}>Missing Required Details</div>
-          <div className="kpi-value" style={{ color: '#dc2626' }}>{summary.missingDetailsCount || 0}</div>
-          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>Mobile, DOB, or Guardian</div>
+          <div className="kpi-label" style={{ color: '#dc2626' }}>Incomplete Profiles</div>
+          <div className="kpi-value" style={{ color: '#dc2626' }}>{totalIncompleteProfiles}</div>
+          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>Trainees with missing profile fields</div>
+        </div>
+        <div className="card kpi-card" style={{ borderLeft: '4px solid #ea580c' }}>
+          <div className="kpi-label" style={{ color: '#ea580c' }}>Total Pending Records</div>
+          <div className="kpi-value" style={{ color: '#ea580c' }}>{summary.totalIncomplete || trainees.length}</div>
+          <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>Missing details or room allocation</div>
         </div>
         <div className="card kpi-card" style={{ borderLeft: '4px solid #7c3aed' }}>
           <div className="kpi-label" style={{ color: '#7c3aed' }}>Pending Room Allocation</div>
@@ -757,7 +835,7 @@ function IncompleteDetails() {
 
       <Card
         title={`Incomplete Trainee Records (${filteredTrainees.length}${cleanQ ? ` of ${trainees.length}` : ''})`}
-        sub="Trainees imported with partial records or awaiting warden room allocation. Finalizing will generate official ID cards and send welcome notifications."
+        sub="Search by Trainee ID, Name, or Mobile Number. Export the full list of incomplete profiles using Download Excel."
         noPad
       >
         <div className="filter-bar">
@@ -774,7 +852,7 @@ function IncompleteDetails() {
           )}
         </div>
         <Table
-          headers={['Trainee ID', 'Name', 'Hostel', 'Missing Fields', 'Room Status', 'Action']}
+          headers={['Trainee ID', 'Name', 'Hostel & Room', 'Pending Count', 'Pending Details', 'Action']}
           empty={
             loading
               ? 'Loading incomplete trainees…'
@@ -786,32 +864,67 @@ function IncompleteDetails() {
             <strong>{t.traineeId || t.qrId || '—'}</strong>,
             <div>
               <div style={{ fontWeight: 700 }}>{t.name}</div>
-              <div className="muted" style={{ fontSize: 12 }}>{t.mobile || 'No mobile'} · {t.email || 'No email'}</div>
+              <div className="muted" style={{ fontSize: 12 }}>
+                {t.mobile || 'No mobile'} · {t.department || t.qualification || 'No dept'}
+              </div>
             </div>,
-            t.hostel || 'Unallocated',
+            <div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t.hostel || 'Unallocated'}</div>
+              <div style={{ marginTop: 3 }}>
+                {t.roomNo ? (
+                  <span className="chip chip-blue" style={{ fontSize: 11 }}>Room {t.roomNo}</span>
+                ) : (
+                  <span className="chip chip-red" style={{ fontSize: 11 }}>Pending Room</span>
+                )}
+              </div>
+            </div>,
+            <div>
+              <span
+                className={`chip ${t.pendingFieldsCount > 0 ? 'chip-amber' : 'chip-green'}`}
+                style={{ fontSize: 11.5, fontWeight: 700 }}
+              >
+                {t.pendingFieldsCount} Pending
+              </span>
+              <div className="muted" style={{ fontSize: 11, marginTop: 3 }}>
+                {t.completedFields}/{t.totalRequiredFields} ({t.completionPercentage}%)
+              </div>
+            </div>,
             <div>
               {(t.missingFields || []).length > 0 ? (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                   {t.missingFields.map((fld) => (
-                    <span key={fld} className="chip chip-amber" style={{ fontSize: 11 }}>{fld}</span>
+                    <span
+                      key={fld}
+                      className="chip chip-amber"
+                      style={{ fontSize: 11, background: '#FEF3C7', color: '#9A3412', borderColor: '#FDE68A' }}
+                    >
+                      {fld}
+                    </span>
                   ))}
                 </div>
               ) : (
                 <span className="chip chip-green" style={{ fontSize: 11 }}>All Fields Present</span>
               )}
             </div>,
-            t.roomNo ? (
-              <span className="chip chip-blue">Room {t.roomNo}</span>
-            ) : (
-              <span className="chip chip-red">Pending Room</span>
-            ),
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              onClick={() => setCompletingTrainee(t)}
-            >
-              <Icon name="check" size={13} /> Complete & Finalize
-            </button>,
+            <div className="row-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                onClick={() => setCompletingTrainee(t)}
+              >
+                <Icon name="check" size={13} /> Complete &amp; Finalize
+              </button>
+              {canOpenProfile && (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => navigate('trainee-profile', { id: t.traineeId || t.qrId, sub: 'edit' })}
+                  title="Edit full profile (including Photo)"
+                >
+                  <Icon name="edit" size={13} /> Edit
+                </button>
+              )}
+            </div>,
           ])}
         />
       </Card>
@@ -829,7 +942,7 @@ function IncompleteDetails() {
 }
 
 export default function Trainees() {
-  const { db, route, navigate, notify, can, canTraineesParent, canTraineeSub, allowedTraineeTabs } = useStore();
+  const { db, config, route, navigate, notify, can, canTraineesParent, canTraineeSub, allowedTraineeTabs } = useStore();
   const [exporting, setExporting] = useState(false);
 
   if (!canTraineesParent || allowedTraineeTabs.length === 0) {
@@ -862,7 +975,7 @@ export default function Trainees() {
 
   const tab = requestedTab || allowedTraineeTabs[0];
   const pendingCount = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length;
-  const incompleteCount = db.trainees.filter(isIncompleteTraineeRecord).length;
+  const incompleteCount = db.trainees.filter((t) => isIncompleteTraineeRecord(t, config.customFields)).length;
   const tabs = allTabs.filter(([id]) => canTraineeSub(id));
 
   const handleDownloadAllTrainees = async () => {

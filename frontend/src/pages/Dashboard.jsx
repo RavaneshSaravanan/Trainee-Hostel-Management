@@ -273,8 +273,8 @@ export default function Dashboard() {
     (t) =>
       !['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus) &&
       t.approvalStatus !== 'REJECTED' &&
-      (['PARTIAL', 'INCOMPLETE', 'PENDING_DETAILS'].includes(t.completionStatus) ||
-        (Array.isArray(t.missingFields) && t.missingFields.length > 0) ||
+      (!isComplete(t, config.customFields) ||
+        ['PARTIAL', 'INCOMPLETE', 'PENDING_DETAILS'].includes(t.completionStatus) ||
         !t.roomNo)
   );
   const link = (id) =>
