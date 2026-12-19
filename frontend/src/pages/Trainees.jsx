@@ -670,7 +670,7 @@ function CompleteTraineeModal({ trainee, hostels, onClose, onCompleted }) {
   );
 }
 
-function IncompleteDetails() {
+function IncompleteDetails({ recordsOnly = false }) {
   const { db, config, refreshState, notify, navigate, canTraineeSub } = useStore();
   const [data, setData] = useState({ trainees: [], summary: {} });
   const [loading, setLoading] = useState(true);
@@ -776,15 +776,16 @@ function IncompleteDetails() {
   };
 
   const { summary = {}, trainees = [] } = data;
+  const scopedTrainees = recordsOnly ? trainees.filter((t) => t.pendingFieldsCount > 0) : trainees;
   const cleanQ = q.trim();
   const lc = cleanQ.toLowerCase();
   const filteredTrainees = cleanQ
-    ? trainees.filter(
+    ? scopedTrainees.filter(
         (t) =>
           matchesTraineeIdOrMobile(t, cleanQ) ||
           String(t.name || '').trim().toLowerCase().includes(lc)
       )
-    : trainees;
+    : scopedTrainees;
 
   const totalIncompleteProfiles = summary.missingDetailsCount ?? trainees.filter((t) => t.pendingFieldsCount > 0).length;
 
@@ -793,10 +794,10 @@ function IncompleteDetails() {
       <div className="page-head" style={{ marginBottom: 14 }}>
         <div>
           <div style={{ fontWeight: 800, fontSize: 17, color: 'var(--purple-900, #3B0F63)' }}>
-            Pending Profile Details ({totalIncompleteProfiles} Incomplete Profile{totalIncompleteProfiles === 1 ? '' : 's'})
+            {recordsOnly ? 'Incomplete Trainee Records' : 'Pending Profile Details'} ({totalIncompleteProfiles} Incomplete Profile{totalIncompleteProfiles === 1 ? '' : 's'})
           </div>
           <div className="muted" style={{ fontSize: 13, marginTop: 2 }}>
-            Dynamically calculated missing profile details and pending room allocations. Updates automatically when profiles are saved.
+            Dynamically calculated missing profile details{recordsOnly ? '' : ' and pending room allocations'}. Updates automatically when profiles are saved.
           </div>
         </div>
         <button
@@ -834,7 +835,7 @@ function IncompleteDetails() {
       </div>
 
       <Card
-        title={`Incomplete Trainee Records (${filteredTrainees.length}${cleanQ ? ` of ${trainees.length}` : ''})`}
+        title={`Incomplete Trainee Records (${filteredTrainees.length}${cleanQ ? ` of ${scopedTrainees.length}` : ''})`}
         sub="Search by Trainee ID, Name, or Mobile Number. Export the full list of incomplete profiles using Download Excel."
         noPad
       >
@@ -960,10 +961,13 @@ export default function Trainees() {
     ['incomplete', 'Incomplete Details'],
     ['pending', 'Pending Review'],
     ['rooms', 'Room Management'],
+    ['incomplete-records', 'Incomplete Trainee Records'],
   ];
   const validTabIds = allTabs.map(([id]) => id);
+  const canOpenTab = (id) =>
+    id === 'incomplete-records' ? canTraineeSub('incomplete') || canTraineeSub('all') : canTraineeSub(id);
 
-  if (requestedTab && (!validTabIds.includes(requestedTab) || !canTraineeSub(requestedTab))) {
+  if (requestedTab && (!validTabIds.includes(requestedTab) || !canOpenTab(requestedTab))) {
     const requestedLabel = (allTabs.find(([id]) => id === requestedTab) || [])[1] || requestedTab;
     return (
       <UnauthorizedAccess
@@ -976,7 +980,13 @@ export default function Trainees() {
   const tab = requestedTab || allowedTraineeTabs[0];
   const pendingCount = db.trainees.filter((t) => t.hostelStatus === 'PENDING REVIEW').length;
   const incompleteCount = db.trainees.filter((t) => isIncompleteTraineeRecord(t, config.customFields)).length;
-  const tabs = allTabs.filter(([id]) => canTraineeSub(id));
+  const incompleteRecordsCount = db.trainees.filter(
+    (t) =>
+      !['PERMANENT VACATE', 'RESIGNED', 'INACTIVE', 'REJECTED'].includes(t.hostelStatus) &&
+      t.approvalStatus !== 'REJECTED' &&
+      computeProfileCompletion(t, config.customFields).pendingFieldsCount > 0
+  ).length;
+  const tabs = allTabs.filter(([id]) => canOpenTab(id));
 
   const handleDownloadAllTrainees = async () => {
     try {
@@ -1031,10 +1041,21 @@ export default function Trainees() {
             {label}
             {id === 'pending' && pendingCount > 0 && <span className="tab-count">{pendingCount}</span>}
             {id === 'incomplete' && incompleteCount > 0 && <span className="tab-count" style={{ background: 'var(--amber, #f59e0b)' }}>{incompleteCount}</span>}
+            {id === 'incomplete-records' && incompleteRecordsCount > 0 && <span className="tab-count" style={{ background: 'var(--red, #dc2626)' }}>{incompleteRecordsCount}</span>}
           </button>
         ))}
       </div>
-      {tab === 'incomplete' ? <IncompleteDetails /> : tab === 'pending' ? <Pending /> : tab === 'rooms' ? <Rooms /> : <Master key={`${route.params.q || ''}|${route.params.details || ''}`} initialQ={route.params.q} initialDetails={route.params.details} />}
+      {tab === 'incomplete' ? (
+        <IncompleteDetails />
+      ) : tab === 'incomplete-records' ? (
+        <IncompleteDetails recordsOnly />
+      ) : tab === 'pending' ? (
+        <Pending />
+      ) : tab === 'rooms' ? (
+        <Rooms />
+      ) : (
+        <Master key={`${route.params.q || ''}|${route.params.details || ''}`} initialQ={route.params.q} initialDetails={route.params.details} />
+      )}
     </>
   );
 }

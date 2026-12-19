@@ -895,7 +895,7 @@ async function fetchDynamicIncompleteTrainees(user) {
   return enriched;
 }
 
-router.get('/warden/incomplete-trainees', auth, requireTraineePermission('incomplete'), async (req, res) => {
+router.get('/warden/incomplete-trainees', auth, requireTraineePermission('incomplete', 'all'), async (req, res) => {
   try {
     const list = await fetchDynamicIncompleteTrainees(req.user);
 

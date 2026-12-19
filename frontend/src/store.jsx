@@ -28,6 +28,8 @@ const HASH_TAB_MAP = {
   all: 'all',
   incomplete: 'incomplete',
   'incomplete-details': 'incomplete',
+  'incomplete-records': 'incomplete-records',
+  'incomplete-trainee-records': 'incomplete-records',
   pending: 'pending',
   'pending-review': 'pending',
   rooms: 'rooms',
